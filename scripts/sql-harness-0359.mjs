@@ -2281,6 +2281,16 @@ await group("fix_an_unconfirmed_payment_is_first_in_list_a", async (db) => {
   eq([due.counts.a_due, due.counts.unconfirmed], [7, 1], "seven due in all, one unconfirmed");
 });
 
+await group("fix_the_claim_answer_carries_no_per_payment_map", async (db) => {
+  // GLM part 1 P3. F14's `states` map (one entry per payment) is the twin check's; the worker's claim answer leaves it out.
+  const s = await scene(db, { parts: false, pays: [["full", 10000], ["full", 10000]] });
+  await fx(db, "update public.catering_refund_observation set lease_until = null");
+  const c = await rpc(db, "catering_refund_sweep_begin", [50]);
+  eq(c.claimed, true, "claimed");
+  eq(Object.keys(c.due).sort(), ["a", "c", "counts", "generated_at", "oldest_read_started_at", "oldest_unchecked_at", "stale_unarmed"], "the claim's work list: the two id lists, the counts, the instants; no `states`");
+  eq(Object.keys((await rpc(db, "catering_refund_sweep_due", [50])).states).sort(), s.pays.map((p) => p.id).sort(), "F14 itself (owner only) still returns the map the twin check reads");
+});
+
 // ── the dispatch ────────────────────────────────────────────────────────────────────────────────────────────
 const { Worker, isMainThread, parentPort, workerData } = await import("node:worker_threads");
 if (isMainThread) {

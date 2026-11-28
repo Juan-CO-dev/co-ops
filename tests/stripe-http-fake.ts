@@ -79,7 +79,20 @@
  * `created` is whole seconds). `addRefund` keeps its own deterministic clock unless given `created`.
  * THE REQUEST HOOK (`onRequest`): awaited before every refund-surface request is answered, with the call; a flow test
  * uses it to run a second press (or a database step) BETWEEN two of the first press's requests.
+ *
+ * ── B1 v2 FIX ROUND: THE ONE POST DOES NOT GO THROUGH `fetch` ──────────────────────────────────────────────────
+ * The create leaves through lib/stripe/post-once.ts (Node's own HTTPS client), because `fetch` re-sends a POST after an
+ * HTTP 421 (Astra P1). This module installs ONE `postOnce` test transport when it is loaded, and that transport routes
+ * the POST into the fake whose `fetch` is the CURRENT global `fetch` (`vi.stubGlobal("fetch", fake.fetch)` mounts both;
+ * `vi.unstubAllGlobals()` unmounts both). With no fake mounted the POST is refused loudly. The transport sends the POST
+ * through the SAME refund world as `fetch`, so `calls` / `httpRequests()` count it exactly as before (`via:
+ * "post_once"`, `redirectMode: "never"`), and it NEVER re-dispatches: a scripted 3xx or 421 is returned as is. A late
+ * answer past the transport's deadline is `no_response: timeout`; a network error (before or after executing) is
+ * `no_response: network_error`. `bendCreateBody` bends a 2xx create answer (the flow tests' "the answer is not this
+ * request's" cases).
  */
+import { __setPostOnceTransportForTests, type PostOnceRequest, type PostOnceResult } from "@/lib/stripe/post-once";
+
 export interface HttpFakeSession {
   id: string;
   /** The account that minted it (its first key) — the only account that can see it. */
@@ -544,6 +557,8 @@ export interface HttpFakeCall {
   redirectMode?: string;
   /** The form body of a POST. */
   body?: string;
+  /** `post_once` = sent through lib/stripe/post-once.ts's transport (the refund create), never `fetch`. */
+  via?: "fetch" | "post_once";
 }
 
 export interface StripeHttpFake {
@@ -571,7 +586,25 @@ export interface StripeHttpFake {
   httpRequests: (method?: "GET" | "POST") => number;
   /** Awaited before a refund-surface request is answered (the interleaving hook; see the header). */
   onRequest: ((call: HttpFakeCall) => void | Promise<void>) | null;
+  /** The `postOnce` transport of THIS fake (the module's dispatcher calls it when this fake's `fetch` is mounted). */
+  postOnce: (req: PostOnceRequest) => Promise<PostOnceResult>;
+  /** Bends the body of a 2xx create answer before it is returned (null = as the world answered). */
+  bendCreateBody: ((body: Record<string, unknown>) => unknown) | null;
 }
+
+/** The property a fake's `fetch` carries: the fake it belongs to (the `postOnce` dispatcher reads it). */
+const FAKE_OF_FETCH = Symbol.for("stripe-http-fake:fake-of-fetch");
+
+/**
+ * THE ONE `postOnce` TEST TRANSPORT (installed when this module loads): the POST goes to the fake whose `fetch` is the
+ * current global `fetch`. A POST with no fake mounted THROWS (the client reports it as `no_response`, and the test's
+ * POST count stays 0: a misconfigured test fails, never a network call).
+ */
+__setPostOnceTransportForTests(async (req) => {
+  const mounted = (globalThis.fetch as unknown as Record<symbol, StripeHttpFake | undefined> | undefined)?.[FAKE_OF_FETCH];
+  if (!mounted) throw new Error("stripe-http-fake: a refund POST with no fake mounted (vi.stubGlobal(\"fetch\", fake.fetch))");
+  return mounted.postOnce(req);
+});
 
 const reply = (status: number, body: unknown) => ({
   ok: status >= 200 && status < 300,
@@ -598,7 +631,7 @@ export function stripeHttpFake(options: RefundWorldOptions = {}): StripeHttpFake
     reply(401, { error: { type: "invalid_request_error", code: "api_key_expired", message: "Expired API Key provided" } });
   const isDown = (key: string, accountId: string | null) => fake.down.has(key) || (accountId !== null && fake.down.has(accountId));
 
-  type RefundInit = { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal | null; redirect?: string };
+  type RefundInit = { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal | null; redirect?: string; via?: "post_once" };
   const refundFetch = async (url: URL, init: RefundInit, endpoint: RefundEndpoint, id: string | null, followed = false): Promise<ReturnType<typeof reply>> => {
     const method = init.method ?? "GET";
     const key = String(init.headers?.Authorization ?? "").replace(/^Bearer /, "");
@@ -608,6 +641,7 @@ export function stripeHttpFake(options: RefundWorldOptions = {}): StripeHttpFake
     const call: HttpFakeCall = {
       account: key, method, path: url.pathname, accountId: resolved.accountId, query: url.search, idempotencyKey,
       redirectMode: init.redirect ?? "follow", ...(followed ? { followed: true } : {}), ...(method === "POST" ? { body: init.body ?? "" } : {}),
+      via: init.via ?? "fetch",
     };
     fake.calls.push(call);
     if (fake.onRequest) await fake.onRequest(call);
@@ -620,7 +654,8 @@ export function stripeHttpFake(options: RefundWorldOptions = {}): StripeHttpFake
 
     if (step?.redirect) {
       // What `fetch` does with a 3xx depends on the request's mode (see the header).
-      if (init.redirect === "manual") return reply(step.redirect, { error: { type: "api_error", message: "stripe-http-fake: redirect" } });
+      // "never" = the post-once transport: like "manual", the 3xx IS the answer (Node's own client never follows).
+      if (init.redirect === "manual" || init.redirect === "never") return reply(step.redirect, { error: { type: "api_error", message: "stripe-http-fake: redirect" } });
       if (init.redirect === "error") throw new TypeError("fetch failed: redirect mode is set to error");
       // "follow": a 307 / 308 re-sends the same request, body and all (a 301 / 302 / 303 turns a POST into a GET).
       const resend = step.redirect === 307 || step.redirect === 308;
@@ -769,6 +804,26 @@ export function stripeHttpFake(options: RefundWorldOptions = {}): StripeHttpFake
     httpRequests: (method) => fake.calls.filter((c) => (c.path === "/v1/refunds" || c.path.startsWith("/v1/refunds/") || c.path.startsWith("/v1/payment_intents/"))
       && (method === undefined || c.method === method)).length,
     onRequest: null,
+    bendCreateBody: null,
+    postOnce: async (req) => {
+      const url = new URL(req.url);
+      if (url.origin !== "https://api.stripe.com" || url.pathname !== "/v1/refunds" || url.search !== "") {
+        throw new Error(`stripe-http-fake: postOnce is modelled for POST https://api.stripe.com/v1/refunds only, not ${url.href}`);
+      }
+      const signal = AbortSignal.timeout(Math.max(1, Number.isFinite(req.timeoutMs) ? req.timeoutMs : 1));
+      let res: ReturnType<typeof reply>;
+      try {
+        // ONE call into the world: `redirect: "never"` returns a 3xx as is; nothing here re-sends on 421 or anything else.
+        res = await refundFetch(url, { method: "POST", headers: { ...req.headers }, body: req.body, signal, redirect: "never", via: "post_once" }, "create", null);
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("stripe-http-fake:")) throw e; // a test defect, never an outcome
+        return { kind: "no_response", code: signal.aborted ? "timeout" : "network_error" };
+      }
+      let body = await res.json();
+      if (fake.bendCreateBody && res.ok && body && typeof body === "object") body = fake.bendCreateBody(body as Record<string, unknown>);
+      return { kind: "response", status: res.status, body: body === undefined ? "" : JSON.stringify(body) };
+    },
   };
+  Object.defineProperty(fake.fetch, FAKE_OF_FETCH, { value: fake });
   return fake;
 }

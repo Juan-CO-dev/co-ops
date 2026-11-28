@@ -203,6 +203,34 @@ describe("step 6: the unconfirmed refund and its exits", () => {
     expect(s).toContain("A person attaches it");
     expect(s).toContain("Release it after 24 h with the finding \"no request\".");
   });
+
+  // ── B1 v2 fix round ──
+  it("(d) Fable P3-10 / DR4: a definite Stripe refusal (already refunded) is unconfirmed too and blocks until released after 24 h", () => {
+    const s = step(6);
+    expect(s).toContain("**A definite Stripe refusal is unconfirmed too.**");
+    expect(s).toContain("even a plain refusal such as \"this charge is already refunded\" (DR4: a status code does not prove the request was not executed).");
+    expect(s).toContain("Such a request blocks its payment until a MoO or the owner releases it after 24 h with the finding from Stripe's log (below).");
+  });
+
+  it("(c) Astra P1: the one request leaves through Node's own HTTPS client, never fetch (the Fetch standard's 421 re-send, verified locally on Node 22, not a Stripe fact)", () => {
+    const s = step(6);
+    expect(s).toContain("The refund request leaves through Node's own HTTPS client on a fresh connection, never through `fetch`:");
+    expect(s).toContain("under the Fetch standard, `fetch` sends a request again on a new connection after an HTTP 421 Misdirected Request answer (verified locally on Node 22; this is the Fetch standard's behaviour, not a Stripe fact).");
+    expect(s).toContain("So one press can never send the same request twice.");
+    expect(s).toContain("A 421, a redirect or any other non-success answer is unconfirmed.");
+  });
+
+  it("(b) the new refusal payment_not_eligible: only CC", () => {
+    const s = step(6);
+    expect(s).toContain("Release and Attach refuse it with `payment_not_eligible` (\"This payment can no longer be refunded here. Tell CC.\"): only CC resolves it.");
+  });
+
+  it("(a) Opus P3-7: rotating a shop's Stripe key strands every open unconfirmed request; resolve them BEFORE rotating, or tell CC", () => {
+    const s = step(6);
+    expect(s).toContain("**Rotating a shop's Stripe key strands every open unconfirmed request of that shop.**");
+    expect(s).toContain("After the rotation, release, attach AND the automatic bind all stop for those requests (`credential_changed`;");
+    expect(s).toContain("Resolve every open unconfirmed request BEFORE rotating a key, or tell CC before you rotate.");
+  });
 });
 
 describe("step 8: the three required statements", () => {

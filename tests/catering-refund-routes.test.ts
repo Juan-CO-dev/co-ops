@@ -448,7 +448,7 @@ describe("2a. the real lib, B2 / B3 NOT in the database (only B1 applied)", () =
     const res = await CHECK(post(`/api/catering/quotes/${order.quote}/refunds/check`, {}), qParams(order.quote));
     expect(res.status).toBe(200);
     const body = await res.json() as { checks: Array<Record<string, unknown>>; summary: { quoteId: string } };
-    expect(body.checks).toEqual([{ paymentId: order.pay.id, result: "complete", reason: null, bound: 0 }]);
+    expect(body.checks).toEqual([{ paymentId: order.pay.id, result: "complete", reason: null, bound: 0, held: [] }]);
     expect(body.summary.quoteId).toBe(order.quote);
     expect(c.stripe.httpRequests("GET")).toBeGreaterThan(0);
     expect(c.stripe.httpRequests("POST")).toBe(0);
@@ -497,9 +497,11 @@ describe("2b. the real lib, B2 / B3 in (the isolated fixture), every part built"
         c.stripe.script("create", status(500));
         const res = await press(o.quote, o.pay.amount, token);
         expect(res.status).toBe(200);
-        const body = await res.json() as { result: { kind: string; rows: Array<{ outcome: string; posted: boolean }> }; summary: unknown };
+        const body = await res.json() as { result: { kind: string; rows: Array<{ outcome: string; posted: boolean; refundStatus: string | null }> }; summary: unknown };
         expect(body.result.kind).toBe("pressed");
         expect(body.result.rows.map((r) => [r.outcome, r.posted])).toEqual([["unconfirmed", true]]);
+        // GLM part 5 P2: the route's JSON carries the create answer's refund status (none here: no 2xx).
+        expect(body.result.rows.map((r) => r.refundStatus)).toEqual([null]);
         expect(body.summary).not.toBeNull();
       }
       expect(c.stripe.httpRequests("POST")).toBe(2);

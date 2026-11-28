@@ -294,6 +294,17 @@ describe("named refusals", () => {
     // 0359 F8 raises nothing the map does not know: the reserve map is 0357's plus v2's three.
     expect(Object.keys(REFUND_RPC_REFUSALS.reserve).filter((n) => !(n in REFUND_SQL_REFUSALS)).sort()).toEqual(["figures_changed", "figures_stale", "refunds_not_activated"]);
   });
+  it("B1 v2 fix round: `payment_not_eligible` (F12 / F16 raise it) is a named 409 on release AND attach, and a route code", () => {
+    expect(REFUND_ERROR_CODES as readonly string[]).toContain("payment_not_eligible");
+    expect(refundRefusal("release", "payment_not_eligible")).toEqual({ status: 409, code: "payment_not_eligible" });
+    expect(refundRefusal("attach", "payment_not_eligible")).toEqual({ status: 409, code: "payment_not_eligible" });
+    expect(refundRefusal("reserve", "payment_not_eligible")).toBeNull();
+    const sql = readFileSync("supabase/migrations/0359_catering_refund_mirror.sql", "utf8");
+    for (const fn of ["catering_refund_release", "catering_refund_attach"]) {
+      const start = sql.indexOf(`create function public.${fn}(`);
+      expect(sql.slice(start, sql.indexOf("end $$;", start)), fn).toContain("raise exception 'payment_not_eligible' using errcode = 'P0001'");
+    }
+  });
   it("the removed 0357-era exports are gone (v2 has ONE figures definition, in SQL)", () => {
     for (const name of ["refundFigures", "stripeCreateFailure", "REFUND_RETRY_WINDOW_MS", "REFUND_SEND_MARGIN_MS", "resendStillInWindow", "requestRetryState", "allocateRefund"]) {
       expect(name in shared, name).toBe(false);
@@ -329,10 +340,12 @@ const map = (raw: unknown, o: Partial<{ canRefund: boolean; canRelease: boolean 
   refundSummaryFromRpc(raw, { quoteId: Q, canRefund: o.canRefund ?? true, canRelease: o.canRelease ?? false, names: { [U]: "Synthetic Person" } })!;
 
 describe("refundSummaryFromRpc — F7 -> the read model", () => {
-  it("a known payment carries its figures, slot, mode and fingerprint; the order total; partsReady", () => {
+  it("a known payment carries its figures (and, for a releaser, its slot, mode, fingerprint and PaymentIntent); the order total; partsReady", () => {
     const s = map(f7([payment({})]));
     expect(s).toMatchObject({ quoteId: Q, locationId: SHOP, canRefund: true, canRelease: false, partsReady: false, allKnown: true, eligiblePayments: 1, refundableTotalCents: 29000 });
-    expect(s.payments[0]).toMatchObject({ id: P1, state: "known", known: true, capturedCents: 30000, countedCents: 1000, refundableCents: 29000, accountSlot: "location", livemode: false, credentialFp: "0123456789abcdef", paymentIntentId: "pi_1" });
+    expect(s.payments[0]).toMatchObject({ id: P1, state: "known", known: true, capturedCents: 30000, countedCents: 1000, refundableCents: 29000 });
+    const r = map(f7([payment({})]), { canRelease: true });
+    expect(r.payments[0]).toMatchObject({ accountSlot: "location", livemode: false, credentialFp: "0123456789abcdef", paymentIntentId: "pi_1" });
     expect(s.totals).toEqual({ capturedCents: 30000, countedCents: 1000, inFlightCents: 0, refundableCents: 29000, outsideAppCents: 0 });
   });
   it.each(["never_read", "dirty", "paused"])("%s: NO figures (null, never 0), no order total, the form is not offered", (state) => {
@@ -391,7 +404,7 @@ describe("refundSummaryFromRpc — F7 -> the read model", () => {
       req({ status: "pending", armed: true, releasable_at: "2026-11-29T10:00:00Z", arm_account_slot: "default", arm_livemode: true, arm_credential_fp: "0123456789abcdef" }),
       req({ status: "submitted", armed: true, stripe_refund_id: "re_1", releasable_at: "2026-11-29T10:00:00Z", requested_at: "2026-11-28T11:00:00Z" }),
       req({ status: "pending", armed: true, legacy: true, requested_at: "2026-11-28T12:00:00Z" }),
-    ] })]));
+    ] })]), { canRelease: true });
     expect(s.requests.map((r) => r.releasableAt)).toEqual(["2026-11-29T10:00:00Z", null, null]);
     expect(s.requests[0]).toMatchObject({ requestedByName: "Synthetic Person", armAccountSlot: "default", armLivemode: true });
     expect(s.requests[2]!.legacy).toBe(true);
@@ -413,6 +426,38 @@ describe("refundSummaryFromRpc — F7 -> the read model", () => {
     expect(requestView({ status: "submitted", armed: true, stripeRefundId: null, lastErrorCode: null })).toBe("closed");
     expect(requestView({ status: "pending", armed: true, stripeRefundId: null, lastErrorCode: "http_500" })).toBe("unconfirmed");
   });
+  // ── B1 v2 fix round ──
+  it("Opus P3-3 / Fable P3-8: credential facts and the PaymentIntent go ONLY to a viewer who may release; null for everyone else", () => {
+    const raw = f7([payment({ requests: [req({ status: "pending", armed: true, arm_account_slot: "location", arm_livemode: false, arm_credential_fp: "0123456789abcdef" })] })]);
+    const viewer = map(raw, { canRelease: false });
+    expect(viewer.payments[0]).toMatchObject({ accountSlot: null, livemode: null, credentialFp: null, paymentIntentId: null });
+    expect(viewer.requests[0]).toMatchObject({ armAccountSlot: null, armLivemode: null, armCredentialFp: null, credentialChanged: false });
+    expect(JSON.stringify(viewer)).not.toContain("0123456789abcdef");
+    expect(JSON.stringify(viewer)).not.toContain("pi_1");
+    const releaser = map(raw, { canRelease: true });
+    expect(releaser.payments[0]).toMatchObject({ accountSlot: "location", livemode: false, credentialFp: "0123456789abcdef", paymentIntentId: "pi_1" });
+    expect(releaser.requests[0]).toMatchObject({ armAccountSlot: "location", armLivemode: false, armCredentialFp: "0123456789abcdef", credentialChanged: false });
+  });
+
+  it("Astra P2-3: each request carries the ARM's own slot / mode / fingerprint; credentialChanged = the last complete read went through another credential", () => {
+    const arm = { status: "pending", armed: true, arm_account_slot: "location", arm_livemode: false, arm_credential_fp: "0123456789abcdef" };
+    const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, boolean]> = [
+      ["the same credential", {}, arm, false],
+      ["another fingerprint", { credential_fp: "fedcba9876543210" }, arm, true],
+      ["another slot", { account_slot: "default" }, arm, true],
+      ["another mode", { livemode: true }, arm, true],
+      ["no complete read yet (nothing to compare)", { account_slot: null, livemode: null, credential_fp: null }, arm, false],
+      ["not armed", { credential_fp: "fedcba9876543210" }, { status: "pending", armed: false }, false],
+      ["a legacy row (no arm fingerprint)", { credential_fp: "fedcba9876543210" }, { status: "pending", armed: true, legacy: true }, false],
+    ];
+    for (const [name, payOver, reqOver, changed] of cases) {
+      const s = map(f7([payment({ ...payOver, requests: [req(reqOver)] })]), { canRelease: true });
+      expect(s.requests[0]!.credentialChanged, name).toBe(changed);
+      // The resolve text names the ARM's values, never the latest read's.
+      if (reqOver.arm_credential_fp) expect(s.requests[0], name).toMatchObject({ armAccountSlot: "location", armLivemode: false, armCredentialFp: "0123456789abcdef" });
+    }
+  });
+
   it("summarizeTotals sums only when every eligible payment is known", () => {
     const s = map(f7([payment({}), payment({ payment_id: P2, captured_cents: 5000, counted_cents: 5000, refundable_cents: 0 })]));
     expect(summarizeTotals(s.payments)).toEqual({ capturedCents: 35000, countedCents: 6000, inFlightCents: 0, refundableCents: 29000, outsideAppCents: 0 });

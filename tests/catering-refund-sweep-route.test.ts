@@ -192,6 +192,48 @@ describe("one run, a concurrent run, the heartbeat and the pass-end stamp", () =
   });
 });
 
+describe("[T6] Astra P2-6: a pass end that was NOT stamped never writes a success heartbeat", () => {
+  it("another claim takes over mid-run (the lease expired): F18 answers `superseded` for the first run -> cron.failure `pass_end_not_stamped` with the same counts, NO cron.success, `{ ok: false }`", async () => {
+    const c = await setup();
+    await pay(c, 8_000);
+    // At the first run's first Stripe request: the lease runs out and a second invocation claims and finishes.
+    let second: Response | null = null;
+    c.stripe.onRequest = async () => {
+      c.stripe.onRequest = null;
+      await kit.elapse(c.db, "6 minutes"); // past the 330-second lease
+      second = await tick();
+    };
+    const res = await tick();
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; error?: string; counts: Record<string, unknown> };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe("pass_end_not_stamped");
+    expect(body.counts).toMatchObject({ pass_end_stamped: false, passes: 1 });
+    expect(second).not.toBeNull();
+    expect(((await second!.json()) as { ok: boolean }).ok).toBe(true);
+    // Two claims, two F18 calls: the second run's stamp ended, the first run's was superseded.
+    const ends = c.calls.filter((x) => x.kind === "rpc" && x.name === "catering_refund_sweep_end");
+    expect(ends).toHaveLength(2);
+    // Heartbeats in order: the second run's success (it finished inside the first), then the first run's FAILURE.
+    const beats = heartbeats();
+    expect(beats.map((b) => b.action)).toEqual(["cron.success", "cron.failure"]);
+    const failure = beats[1]!.metadata!;
+    expect(failure).toMatchObject({ job: "catering-refund-sweep", error: "pass_end_not_stamped", pass_end_stamped: false, passes: 1 });
+    expect(failure).toEqual({ ...body.counts, error: "pass_end_not_stamped" }); // the same counts as the answer
+    expect(JSON.stringify(failure)).not.toMatch(ID_SHAPED);
+    expect(c.stripe.httpRequests("POST")).toBe(0);
+  });
+
+  it("F18 itself fails (an error answer): cron.failure `pass_end_not_stamped`, no cron.success", async () => {
+    const c = await setup();
+    await pay(c, 8_000);
+    h.sb = refundClient(c.db, { calls: c.calls, rpc: { catering_refund_sweep_end: () => ({ data: null, error: { code: "57014", message: "canceling statement due to statement timeout" } }) } });
+    const res = await tick();
+    expect([res.status, ((await res.json()) as { ok: boolean; error: string }).error]).toEqual([200, "pass_end_not_stamped"]);
+    expect(heartbeats().map((b) => [b.action, b.metadata?.error])).toEqual([["cron.failure", "pass_end_not_stamped"]]);
+  });
+});
+
 describe("[R10] the daily-window re-read is not starved by slow class-A reads, over repeated runs", () => {
   it("a day-100 `succeeded` refund: the re-read goes FIRST and the exact GET is made in the first run; Stripe reverses it; the next run's mirror records failed <- succeeded", async () => {
     const c = await setup();

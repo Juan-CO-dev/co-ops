@@ -355,6 +355,48 @@ describe("every provider failure still reaches F6 with a named reason [R3]", () 
     noPosts(c);
   });
 
+  // ── B1 v2 fix round: the lib follows the SQL fixes (F6 `stamped`, F6 `held`) ──
+  it("the real replaced read carries `stamped: true` (its dirty mark was written) and reads read_replaced", async () => {
+    const c = await setup();
+    const p = await c.pay(10_000);
+    c.stripe.onRequest = async (call) => {
+      if (call.path.startsWith("/v1/payment_intents/") && rpcCalls(c, "catering_refund_read_begin").length === 1) {
+        c.stripe.onRequest = null;
+        await kit.begin(c.db, p.id);
+      }
+    };
+    const out = await runRefundRead(c.sb, p.id, deadline());
+    expect(out.recorded).toMatchObject({ result: "read_replaced", stamped: true });
+    expect(out.result).toBe("read_replaced");
+  });
+
+  it.each([
+    ["stamped: false", { result: "read_replaced", reason: "read_replaced", stamped: false }],
+    ["no `stamped` at all", { result: "read_replaced", reason: "read_replaced" }],
+  ])("a read_replaced answer with %s is record_failed (`replaced_unstamped`): the dirty mark was not written, never treated as recorded", async (_n, answer) => {
+    const c = await setup();
+    const p = await c.pay(10_000);
+    const sb = refundClient(c.db, { calls: c.calls, rpc: { catering_refund_record_read: () => ({ data: answer, error: null }) } });
+    const out = await runRefundRead(sb, p.id, deadline());
+    expect(out).toMatchObject({ result: "record_failed", reason: "replaced_unstamped", readToken: null });
+    noPosts(c);
+  });
+
+  it("a complete answer's `held` is carried as { requestId, refundId, reason } (and `bound` stays only what was bound)", async () => {
+    const c = await setup();
+    const p = await c.pay(10_000);
+    const REQ = "11111111-2222-4333-8444-555555555555";
+    const sb = refundClient(c.db, { calls: c.calls, rpc: { catering_refund_record_read: () => ({
+      data: { result: "complete", read_token: "tok_fake", bound: [], held: [{ request_id: REQ, refund_id: "re_fake_held", reason: "credential_changed" }] }, error: null,
+    }) } });
+    const out = await runRefundRead(sb, p.id, deadline());
+    expect(out.result).toBe("complete");
+    expect(out.bound).toEqual([]);
+    expect(out.held).toEqual([{ requestId: REQ, refundId: "re_fake_held", reason: "credential_changed" }]);
+    // A real complete read with nothing held carries an empty list.
+    expect((await runRefundRead(c.sb, p.id, deadline())).held).toEqual([]);
+  });
+
   it("an ineligible payment is not read at all (F5 answers eligible: false; no GET, no F6)", async () => {
     const c = await setup();
     const due = await c.w.pay(c.quote, "balance", 5_000, { status: "due" });

@@ -339,7 +339,9 @@ describe("createRefund", () => {
     expect(posts()).toHaveLength(1);
     expect(posts()[0]!.idempotencyKey).toBe(refundIdempotencyKey(REQ));
     expect(posts()[0]!.idempotencyKey).toBe(`catering-refund:${REQ}`);
-    expect(posts()[0]!.redirectMode).toBe("manual");
+    // The one POST leaves through lib/stripe/post-once.ts, never `fetch` (Astra P1: fetch re-sends after a 421).
+    expect(posts()[0]!.via).toBe("post_once");
+    expect(posts()[0]!.redirectMode).toBe("never");
     expect(posts()[0]!.body).toBe(`payment_intent=${PI}&amount=2500&reason=requested_by_customer&metadata%5Brefund_request_id%5D=${REQ}&metadata%5Bquote_id%5D=${QUOTE}&metadata%5Bpayment_id%5D=${PAY}`);
   });
 
@@ -360,6 +362,8 @@ describe("createRefund", () => {
       ["307 (not followed)", redirect(307), "refused"],
       ["308 (not followed)", redirect(308), "refused"],
       ["2xx unparseable", status(200, { id: "re_x" }), "unparseable"],
+      // B1 v2 fix round (Astra P1): `fetch` re-sends a POST after a 421 Misdirected Request; the transport never does.
+      ["421 (never re-sent)", status(421, { error: { code: "misdirected_request_fake", message: "x" } }), "refused"],
     ];
     it.each(cases)("%s: exactly ONE HTTP request, the outcome is not `created`", async (_name, step, kind, timeoutMs) => {
       stripe.script("create", step);
@@ -368,7 +372,22 @@ describe("createRefund", () => {
       expect(stripe.httpRequests("POST")).toBe(1);
       expect(stripe.httpRequests()).toBe(1);
       expect(stripe.calls.some((c) => c.followed)).toBe(false);
+      expect(stripe.calls.every((c) => c.via === "post_once")).toBe(true);
       if (out.kind === "refused") expect(out.httpStatus).toBe(Number(_name.slice(0, 3)) || out.httpStatus);
+    });
+
+    it("a 421 is `refused` with its own status and Stripe's code; nothing is saved under the key; ONE request", async () => {
+      stripe.script("create", status(421, { error: { code: "misdirected_request_fake", message: "x" } }));
+      expect(await createRefund(KEY_A, INPUT)).toMatchObject({ kind: "refused", httpStatus: 421, code: "misdirected_request_fake" });
+      expect(stripe.httpRequests("POST")).toBe(1);
+      expect(stripe.world.creates).toEqual([]);
+    });
+
+    it("a POST with NO fake mounted never reaches anything: no_response, zero requests (the transport refuses)", async () => {
+      vi.unstubAllGlobals();
+      vi.stubGlobal("fetch", vi.fn(() => { throw new Error("no fetch in this test"); }));
+      expect(await createRefund(KEY_A, INPUT)).toEqual({ kind: "no_response", code: "network_error" });
+      expect(stripe.calls).toHaveLength(0);
     });
 
     it("the 307 / 308 are named, and the refusal keeps Stripe's code", async () => {
@@ -406,14 +425,14 @@ describe("createRefund", () => {
       expect(stripe.calls).toHaveLength(0);
     });
 
-    it("statically: createRefund makes ONE fetch, has no loop, and sends redirect: \"manual\"", () => {
-      const src = readFileSync("lib/stripe/client.ts", "utf8");
+    it("statically: createRefund makes ONE postOnce and NO fetch, has no loop, and never calls itself", () => {
+      const src = readFileSync("lib/stripe/client.ts", "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
       const start = src.indexOf("export async function createRefund(");
       expect(start).toBeGreaterThan(0);
       const body = src.slice(start, src.indexOf("\n}\n", start));
-      expect(body.match(/\bfetch\(/g)).toHaveLength(1);
+      expect(body.match(/\bpostOnce\(/g)).toHaveLength(1);
+      expect(body).not.toMatch(/\bfetch\b/);
       expect(body).not.toMatch(/\b(for|while|do)\s*[({]/);
-      expect(body).toContain('redirect: "manual"');
       expect(body.match(/createRefund\(/g)).toHaveLength(1); // its own signature: it never calls itself
     });
   });

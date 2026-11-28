@@ -236,14 +236,19 @@ export interface RefundReservedRow {
  *   not_armable   F9 found the row already armed / closed: its ACTUAL state is in `rowState`, never assumed "not sent"
  *   armed_unsent  the row IS armed but nothing was sent (`cause`): it reads unconfirmed, is never POSTed, and a
  *                 release after 24 h with the finding `no_request` closes it (runbook step 6)
- *   cancel_failed F11 could not be called: the row is reserved and unarmed; the sweep cancels it after 15 minutes
+ *   cancel_failed F11 could not be called, and the row is KNOWN unarmed: no arm was asked (`deadline`, `stopped`,
+ *                 `payment_intent_changed`) or the arm ANSWERED a refusal (`figures_stale`, `deadline_passed`). The row
+ *                 is reserved and unarmed; the sweep cancels it after 15 minutes
+ *   state_unknown the arm got NO answer (`arm_unanswered`) and F11 got none either (Opus P2-1): the arm may have
+ *                 committed, so the row may be reserved (the sweep cancels it) OR armed (unconfirmed: it blocks the
+ *                 payment until it is released after 24 h). Nothing was sent by this press; check the list
  *   row_not_found F9 / F11 no longer find the row
  */
 export type RefundRowOutcomeKind =
   | "created" | "unconfirmed" | "answer_mismatch" | "answer_conflict" | "answered_after_release"
   | "already_bound_unconfirmed_answer" | "closed" | "finish_not_armed" | "finish_state_changed" | "finish_not_found"
   | "finish_unrecorded"
-  | "never_sent" | "not_armable" | "armed_unsent" | "cancel_failed" | "row_not_found";
+  | "never_sent" | "not_armable" | "armed_unsent" | "cancel_failed" | "state_unknown" | "row_not_found";
 
 /** Why a row was not POSTed. */
 export type RefundNotSentCause =
@@ -269,6 +274,12 @@ export interface RefundRowOutcome {
   accountSlot: RefundAccountSlot | null;
   /** The POST's HTTP status, when an answer came back. */
   httpStatus: number | null;
+  /**
+   * Stripe's own `status` of the refund the create ANSWER carried (a 2xx with a well-formed refund), verbatim, else
+   * null (GLM part 5 P2). `created` means the request is bound to that refund, not that money moved: a `failed` or
+   * `canceled` refund is still bound, and this says so.
+   */
+  refundStatus: string | null;
   /** The row as F9 / F10 / F11 reported it (status, armed, refund id). */
   rowState: { status: string | null; armed: boolean | null; stripeRefundId: string | null } | null;
   alreadyBound: boolean;
@@ -344,7 +355,11 @@ async function cancelUnarmed(sb: ServiceClient, requestId: string, why: string):
   }
 }
 
-/** The outcome of a row this press did NOT post, from F11's answer (the row's real state, never assumed). */
+/**
+ * The outcome of a row this press did NOT post, from F11's answer (the row's real state, never assumed). With no
+ * answer from F11 the outcome says only what is KNOWN: after an arm that got no answer the arm may have committed
+ * (`state_unknown`); otherwise the row is known unarmed (`cancel_failed`).
+ */
 function fromCancel(base: Omit<RefundRowOutcome, "outcome" | "posted" | "cause" | "rowState">, cause: RefundNotSentCause, c: RowAnswer | null): RefundRowOutcome {
   const rowState = rowStateOf(c);
   const out = (outcome: RefundRowOutcomeKind): RefundRowOutcome => ({ ...base, outcome, posted: false, cause, rowState });
@@ -352,7 +367,7 @@ function fromCancel(base: Omit<RefundRowOutcome, "outcome" | "posted" | "cause" 
     case "cancelled": return out("never_sent");
     case "not_cancelled": return out(c.armed === true && c.status === "pending" ? "armed_unsent" : "not_armable");
     case "not_found": return out("row_not_found");
-    default: return out("cancel_failed");
+    default: return out(cause === "arm_unanswered" ? "state_unknown" : "cancel_failed");
   }
 }
 
@@ -441,7 +456,7 @@ export async function requestRefund(actor: AuthContext, quoteId: string, body: R
     const owner = read?.owner ?? null;
     const base = {
       requestId: r.id, paymentId: r.payment_id, amountCents: Number(r.amount_cents), stripeRefundId: null,
-      accountSlot: owner?.credential.slot ?? null, httpStatus: null, alreadyBound: false,
+      accountSlot: owner?.credential.slot ?? null, httpStatus: null, refundStatus: null, alreadyBound: false,
     };
     const notSent = async (cause: RefundNotSentCause): Promise<RefundRowOutcome> => fromCancel(base, cause, (await cancelUnarmed(sb, r.id, cause)).answer);
 
@@ -483,10 +498,13 @@ export async function requestRefund(actor: AuthContext, quoteId: string, body: R
         continue;
     }
 
-    if (!arm) continue; // unreachable: every other answer continued above
-    // Armed. POST only through the credential THIS read resolved, and only when it is the one the arm recorded [T5].
+    // Unreachable (every other answer continued above): an unreachable state never silently drops a reserved row.
+    if (!arm) throw new Error("requestRefund: an `armed` answer with no arm");
+    // Armed. POST only through the credential THIS read resolved, and only when it is the one the arm recorded [T5]:
+    // the fingerprint, the slot AND the mode (GLM part 5 P3).
     const armedState = { status: "pending", armed: true, stripeRefundId: null };
     if (arm.credential_fp !== owner.credential.fingerprint || arm.account_slot !== owner.credential.slot
+        || arm.livemode !== owner.livemode
         || arm.payment_intent !== owner.paymentIntentId || Number(arm.amount_cents) !== Number(r.amount_cents)) {
       rows.push({ ...base, outcome: "armed_unsent", posted: false, cause: "credential_mismatch", rowState: armedState });
       stopped = true;
@@ -522,6 +540,7 @@ export async function requestRefund(actor: AuthContext, quoteId: string, body: R
       posted: true,
       cause: null,
       httpStatus,
+      refundStatus: answer.kind === "created" ? answer.refund.status : null,
       stripeRefundId: fin?.stripe_refund_id ?? (answer.kind === "created" ? answer.refund.id : null),
       rowState: fin ? rowStateOf(fin) : armedState,
       alreadyBound: fin?.already_bound === true,
@@ -544,7 +563,7 @@ export async function requestRefund(actor: AuthContext, quoteId: string, body: R
       metadata: {
         quote_id: quoteId, payment_id: row.paymentId, location_id: quote.location_id, amount_cents: row.amountCents,
         outcome: row.outcome, posted: row.posted, cause: row.cause, http_status: row.httpStatus,
-        stripe_refund_id: row.stripeRefundId, account_slot: row.accountSlot, already_bound: row.alreadyBound,
+        stripe_refund_id: row.stripeRefundId, refund_status: row.refundStatus, account_slot: row.accountSlot, already_bound: row.alreadyBound,
         row_status: row.rowState?.status ?? null, row_armed: row.rowState?.armed ?? null,
       },
       ipAddress: null,
@@ -562,6 +581,11 @@ export interface RefundCheckResult {
   reason: string | null;
   /** Requests this read bound by itself. */
   bound: number;
+  /**
+   * Requests whose matching refund this read found but did NOT bind: the read went through another credential than
+   * the arm recorded (`credential_changed`). The panel: "found a matching refund but the Stripe key changed: tell CC".
+   */
+  held: Array<{ requestId: string; refundId: string; reason: string }>;
 }
 
 /**
@@ -581,10 +605,10 @@ export async function checkRefunds(actor: AuthContext, quoteId: string, opts: { 
   return Promise.all(summary.payments.filter((p) => p.eligible).map(async (p) => {
     try {
       const out = await runRefundRead(sb, p.id, { deadlineMs });
-      return { paymentId: p.id, result: out.result, reason: out.reason, bound: out.bound.length };
+      return { paymentId: p.id, result: out.result, reason: out.reason, bound: out.bound.length, held: out.held };
     } catch (e) {
       if (e instanceof RefundsUnavailableError) throw unavailable();
-      return { paymentId: p.id, result: "record_failed" as const, reason: "begin_failed", bound: 0 };
+      return { paymentId: p.id, result: "record_failed" as const, reason: "begin_failed", bound: 0, held: [] };
     }
   }));
 }

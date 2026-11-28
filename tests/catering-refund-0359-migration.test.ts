@@ -424,7 +424,7 @@ const PLAN_TESTS = [
   "fix_guard_is_owner_only_under_supabase_default_privileges", "fix_release_and_attach_refuse_an_ineligible_payment",
   "fix_a_read_through_another_credential_does_not_bind", "fix_read_replaced_reports_its_stamp",
   "fix_a_bulk_stamp_never_moves_a_stamp_back", "fix_parts_ready_ignores_a_function_of_another_owner",
-  "fix_an_unconfirmed_payment_is_first_in_list_a",
+  "fix_an_unconfirmed_payment_is_first_in_list_a", "fix_the_claim_answer_carries_no_per_payment_map",
 ];
 
 describe("the executable proof", () => {
@@ -439,7 +439,7 @@ describe("the executable proof", () => {
   it("scripts/sql-harness-0359.mjs (PGlite, the REAL 0357 -> 0358 -> 0359) runs green, every group by name", () => {
     const out = execFileSync(process.execPath, ["scripts/sql-harness-0359.mjs"], { encoding: "utf8", timeout: 1_500_000, maxBuffer: 64 * 1024 * 1024 });
     expect(out).not.toContain("FAIL ");
-    expect(out).toMatch(/^PASS 0359: \d+ checks in 87 groups/m);
+    expect(out).toMatch(/^PASS 0359: \d+ checks in 88 groups/m);
     for (const name of PLAN_TESTS) expect(out, name).toMatch(new RegExp(`^ok   GROUP ${name} \\(\\d+ checks`, "m"));
   }, 1_600_000);
 });

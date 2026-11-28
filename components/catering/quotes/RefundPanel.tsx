@@ -128,7 +128,15 @@ export function RefundPanel({
   const money = (c: number) => formatCents(c, language);
   const when = (iso: string) => `${formatDateLabel(etCalendarDate(iso), language)} ${formatTime(iso, language)}`;
 
-  const [summary, setSummary] = useState<RefundSummary | null>(null);
+  /**
+   * The summary AND the action counter it was loaded after [Astra P2-4]. Every answered action (press, check, release,
+   * attach: success or error) bumps the counter; a summary is CURRENT only when it was loaded after the last action
+   * (its `seq` equals the counter). Figures and the form render only from a current summary, so a failed refresh after
+   * an action can never leave the pre-action figures on screen: by construction, not by a flag someone must clear.
+   */
+  const [loaded, setLoaded] = useState<{ summary: RefundSummary; seq: number } | null>(null);
+  const seqRef = useRef(0);
+  const [seq, setSeq] = useState(0);
   const [loadFailed, setLoadFailed] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [mode, setMode] = useState<"full" | "partial">("full");
@@ -145,33 +153,49 @@ export function RefundPanel({
   const heldRef = useRef<TierB | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<TranslationKey | null>(null);
+  /** What the last "Check Stripe now" came to when it was not a full success [Fable P2-2 / Astra P2-5]. */
+  const [checkWarn, setCheckWarn] = useState<{ incomplete: { n: number; total: number } | null; held: boolean } | null>(null);
   const [press, setPress] = useState<RefundPressResult | null>(null);
   const [resolve, setResolve] = useState<Record<string, ResolveState>>({});
   /** Requests the server answered `credential_changed` for [T5]: no form any more, the CC line. */
-  const [credentialChanged, setCredentialChanged] = useState<ReadonlySet<string>>(() => new Set());
+  const [refusedCredential, setRefusedCredential] = useState<ReadonlySet<string>>(() => new Set());
 
   const hold = (a: TierB | null) => {
     heldRef.current = a;
     setHeld(a);
   };
 
+  /** An action was answered: every summary loaded before it is no longer current. Returns the new counter. */
+  const actionAnswered = (): number => {
+    seqRef.current += 1;
+    setSeq(seqRef.current);
+    setLoadFailed(false);
+    return seqRef.current;
+  };
+  /** Keep a summary loaded after action `at`; never replace a newer one with an older one. */
+  const accept = (s: RefundSummary, at: number) => setLoaded((prev) => (prev && prev.seq > at ? prev : { summary: s, seq: at }));
+
   const load = useCallback(async () => {
     // Nothing between a password unlock and the action it was typed for.
     if (heldRef.current) return;
+    const at = seqRef.current;
+    let fresh: RefundSummary | null = null;
     try {
       const r = await fetch(`/api/catering/quotes/${quoteId}/refunds`, { redirect: "manual" });
-      if (!r.ok) {
-        setLoadFailed(true);
-        return;
+      if (r.ok) {
+        const body = (await r.json()) as { summary?: unknown };
+        if (isSummary(body.summary)) fresh = body.summary;
       }
-      const body = (await r.json()) as { summary?: unknown };
-      if (!isSummary(body.summary)) {
-        setLoadFailed(true);
-        return;
-      }
-      setSummary(body.summary);
-      setLoadFailed(false);
     } catch {
+      fresh = null;
+    }
+    // An answer to a read started before a later action is not about the current state: drop it.
+    if (at !== seqRef.current) return;
+    if (fresh) {
+      const s = fresh;
+      setLoaded((prev) => (prev && prev.seq > at ? prev : { summary: s, seq: at }));
+      setLoadFailed(false);
+    } else {
       setLoadFailed(true);
     }
   }, [quoteId]);
@@ -182,13 +206,16 @@ export function RefundPanel({
     void fetch(`/api/catering/quotes/${quoteId}/refunds`, { redirect: "manual" })
       .then((r) => (r.ok ? (r.json() as Promise<{ summary?: unknown }>) : null))
       .then((body) => {
-        if (!alive) return;
+        if (!alive || seqRef.current !== 0) return;
         const ok = !!body && isSummary(body.summary);
-        if (ok) setSummary(body.summary as RefundSummary);
+        if (ok) {
+          const s = body.summary as RefundSummary;
+          setLoaded((prev) => prev ?? { summary: s, seq: 0 });
+        }
         setLoadFailed(!ok);
       })
       .catch(() => {
-        if (alive) setLoadFailed(true);
+        if (alive && seqRef.current === 0) setLoadFailed(true);
       });
     return () => {
       alive = false;
@@ -201,11 +228,23 @@ export function RefundPanel({
     setChecking(true);
     setError(null);
     setNotice(null);
+    setCheckWarn(null);
     const res = await post(`/api/catering/quotes/${quoteId}/refunds/check`, {});
     setChecking(false);
-    if (isSummary(res.data.summary)) setSummary(res.data.summary);
-    if (res.ok) setNotice("catering.refunds.payment.check_done");
-    else setError(res.code);
+    const at = actionAnswered();
+    if (isSummary(res.data.summary)) accept(res.data.summary, at);
+    else void load();
+    if (!res.ok) {
+      setError(res.code);
+      return;
+    }
+    // A 200 says the route ran, not that Stripe was read: only a check whose every read is `complete` is "checked".
+    const checks = Array.isArray(res.data.checks) ? (res.data.checks as unknown[]).map((c) => (c && typeof c === "object" ? (c as Record<string, unknown>) : {})) : [];
+    const notDone = checks.filter((c) => c.result !== "complete").length;
+    const heldCandidate = checks.some((c) => Array.isArray(c.held) && c.held.length > 0);
+    const allDone = checks.length > 0 && notDone === 0;
+    if (allDone) setNotice("catering.refunds.payment.check_done");
+    if (!allDone || heldCandidate) setCheckWarn({ incomplete: allDone ? null : { n: notDone, total: checks.length }, held: heldCandidate });
   };
 
   const closeForm = () => {
@@ -225,6 +264,7 @@ export function RefundPanel({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setCheckWarn(null);
     if (a.kind === "refund") setPress(null);
     const res = await post(a.url, a.body);
     setBusy(false);
@@ -234,14 +274,15 @@ export function RefundPanel({
     }
     setStepUpOpen(false);
     hold(null);
-    const fresh = isSummary(res.data.summary) ? res.data.summary : null;
-    if (fresh) setSummary(fresh);
+    // Answered (success or error): the figures from before it are withdrawn until a summary loaded after it arrives.
+    const at = actionAnswered();
+    if (isSummary(res.data.summary)) accept(res.data.summary, at);
+    else void load();
     if (a.kind === "refund") {
       if (res.ok) {
         const result = res.data.result as RefundPressResult | undefined;
         setPress(result && (result.kind === "replay" || result.kind === "pressed") ? result : null);
         closeForm();
-        if (!fresh) void load();
         onChanged();
         return;
       }
@@ -249,7 +290,6 @@ export function RefundPanel({
       if (REDRAW_CODES.has(res.code)) {
         setReview(null);
         setToken(newToken());
-        if (!fresh) void load();
       }
       return;
     }
@@ -260,16 +300,15 @@ export function RefundPanel({
         delete next[a.requestId];
         return next;
       });
-      if (!fresh) void load();
       onChanged();
       return;
     }
     setError(res.code);
-    if (res.code === "credential_changed") setCredentialChanged((s) => new Set([...s, a.requestId]));
+    if (res.code === "credential_changed") setRefusedCredential((s) => new Set([...s, a.requestId]));
   };
 
   // A failed read is NOT "nothing to refund": say so, keep a way to try again.
-  if (loadFailed && !summary) {
+  if (loadFailed && !loaded) {
     return (
       <div className="co-card flex flex-col gap-2 p-4" data-testid="refund-panel-unavailable" role="status">
         <h3 className="text-sm font-bold uppercase tracking-[0.14em] text-co-text-dim">{t("catering.refunds.heading")}</h3>
@@ -282,13 +321,17 @@ export function RefundPanel({
       </div>
     );
   }
-  if (!summary) return null;
+  if (!loaded) return null;
+  const summary = loaded.summary;
+  /** Loaded after the last answered action [Astra P2-4]. Not current = no figure, no form, no resolve step. */
+  const current = loaded.seq === seq;
   const { totals } = summary;
   // Nothing taken through Stripe, nothing by hand, no request: there is no refund story to tell.
-  if (summary.eligiblePayments === 0 && totals.outsideAppCents === 0 && summary.requests.length === 0) return null;
+  if (current && summary.eligiblePayments === 0 && totals.outsideAppCents === 0 && summary.requests.length === 0) return null;
 
   const locked = held !== null || busy || checking;
-  const offered = refundFormOffered(summary);
+  // The form exists only on a CURRENT summary [Astra P2-4]: every prompt, button, form and confirm below hangs off this.
+  const offered = current && refundFormOffered(summary);
   const total = offered ? (summary.refundableTotalCents as number) : 0;
   const trigger: RefundTrigger = openTrigger ?? "panel";
   const showForm = offered && (formOpen || openTrigger !== null);
@@ -323,12 +366,22 @@ export function RefundPanel({
   const stripeStatus = (s: string | null) =>
     t(`catering.refunds.stripe_status.${(STRIPE_STATUSES as readonly string[]).includes(s ?? "") ? s : "unknown"}` as TranslationKey);
 
+  /** Stripe's status in the create answer (`refundStatus`): a created refund Stripe reports failed / canceled returned no money. */
+  const createdNoMoney = (row: RefundRowOutcome): string | null => {
+    const s = row.refundStatus;
+    return row.outcome === "created" && (s === "failed" || s === "canceled") ? s : null;
+  };
+
   const outcomeText = (row: RefundRowOutcome): string => {
     const amount = money(row.amountCents);
     const cause = t(`catering.refunds.cause.${row.cause ?? "unknown"}` as TranslationKey);
     switch (row.outcome) {
-      case "created":
+      case "created": {
+        // Created, but Stripe says failed / canceled: no money moved, and it must not read as done [GLM part 5 P2].
+        const dead = createdNoMoney(row);
+        if (dead) return t("catering.refunds.outcome.created_no_money", { amount, status: stripeStatus(dead) });
         return t("catering.refunds.outcome.created", { amount, refund: row.stripeRefundId ?? "" });
+      }
       case "never_sent":
         return t("catering.refunds.outcome.never_sent", { amount, cause });
       case "armed_unsent":
@@ -344,9 +397,12 @@ export function RefundPanel({
       : t("catering.refunds.refund.line_no_amount", { refund: f.refundId, status: stripeStatus(f.status), date: f.createdAt ? when(f.createdAt) : "" });
 
   const renderResolve = (p: RefundPaymentView, r: RefundRequestView) => {
+    // Where the request was SENT (the arm's slot, mode and fingerprint), never the payment's latest read [Astra P2-3].
     const slot = r.armAccountSlot;
     const live = r.armLivemode;
-    if (r.legacy || credentialChanged.has(r.id) || slot === null || live === null) {
+    const fp = r.armCredentialFp !== null && r.armCredentialFp.length > 0 ? r.armCredentialFp : null;
+    // The key changed since it was sent [Opus P3-7, T5]: neither form can succeed, so neither is offered.
+    if (r.legacy || r.credentialChanged || refusedCredential.has(r.id) || slot === null || live === null || fp === null) {
       return (
         <p className="text-xs font-semibold text-co-cta-text" data-testid="refund-resolve-legacy">
           {t("catering.refunds.resolve.legacy")}
@@ -367,7 +423,7 @@ export function RefundPanel({
             mode: t(live ? "catering.refunds.resolve.mode.live" : "catering.refunds.resolve.mode.test"),
           })}
         </p>
-        {p.credentialFp && <p className="text-[11px] text-co-text-dim">{t("catering.refunds.resolve.fingerprint", { fp: p.credentialFp })}</p>}
+        <p className="text-[11px] text-co-text-dim" data-testid="refund-resolve-fp">{t("catering.refunds.resolve.fingerprint", { fp })}</p>
         <fieldset className="flex flex-col gap-1">
           <legend className="text-sm text-co-text">{t("catering.refunds.resolve.question", { key: refundIdempotencyKey(r.id) })}</legend>
           {FINDINGS.map((f) => (
@@ -388,7 +444,21 @@ export function RefundPanel({
 
         {st.finding === "unclear" && <p className="text-sm font-semibold text-co-cta-text" data-testid="refund-resolve-unclear">{t("catering.refunds.resolve.unclear")}</p>}
 
-        {st.finding === "request_succeeded" && attachable.length === 0 && (
+        {/* The server attaches only on a known payment, so the list (and its amounts) is offered only then [Fable P3-7]. */}
+        {st.finding === "request_succeeded" && !p.known && (
+          <div className="flex flex-col gap-2" data-testid="refund-attach-unknown">
+            <p className="text-sm font-semibold text-co-warning-text">{t("catering.refunds.payment.checking")}</p>
+            {summary.canRefund && (
+              <div>
+                <button type="button" disabled={locked} onClick={() => void check()} className={BTN_SMALL} data-testid="refund-attach-check">
+                  {checking ? t("catering.refunds.working") : t("catering.refunds.payment.check_now")}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {st.finding === "request_succeeded" && p.known && attachable.length === 0 && (
           <div className="flex flex-col gap-2" data-testid="refund-attach-none">
             <p className="text-sm font-semibold text-co-cta-text">{t("catering.refunds.resolve.attach_none")}</p>
             {summary.canRefund && (
@@ -401,7 +471,7 @@ export function RefundPanel({
           </div>
         )}
 
-        {st.finding === "request_succeeded" && attachable.length > 0 && (
+        {st.finding === "request_succeeded" && p.known && attachable.length > 0 && (
           <div className="flex flex-col gap-2" data-testid="refund-attach">
             <fieldset className="flex flex-col gap-1">
               <legend className={FIELD_LABEL}>{t("catering.refunds.resolve.attach_pick")}</legend>
@@ -550,6 +620,12 @@ export function RefundPanel({
         ) : (
           <div className="flex flex-col gap-2">
             <p className="text-sm font-semibold text-co-warning-text" role="status">{t("catering.refunds.payment.checking")}</p>
+            {/* Why the last read did not finish: the reason CODE verbatim (a system key, not translated) [Fable P2-2]. */}
+            {p.lastAttemptResult !== null && p.lastAttemptResult !== "complete" && (
+              <p className="text-xs text-co-text-muted" data-testid="refund-last-check" data-code={p.lastAttemptResult}>
+                {t("catering.refunds.payment.last_check_failed", { code: p.lastAttemptResult })}
+              </p>
+            )}
             {summary.canRefund && (
               <div>
                 <button type="button" disabled={locked} onClick={() => void check()} className={BTN_SMALL} data-testid="refund-check-now">
@@ -590,7 +666,22 @@ export function RefundPanel({
     <div className="co-card flex flex-col gap-3 p-4" data-testid="refund-panel">
       <h3 className="text-sm font-bold uppercase tracking-[0.14em] text-co-text-dim">{t("catering.refunds.heading")}</h3>
 
-      {summary.eligiblePayments > 0 &&
+      {!current &&
+        (loadFailed ? (
+          <div className="flex flex-col gap-2" role="alert" data-testid="refund-panel-withdrawn">
+            <p className="text-sm font-semibold text-co-cta-text">{t("catering.refunds.stale")}</p>
+            <div>
+              {/* GET only: re-fetches the summary, sends nothing. */}
+              <button type="button" disabled={locked} onClick={() => void load()} className={BTN_SMALL} data-testid="refund-reload">
+                {t("catering.refunds.reload")}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="text-sm text-co-text-muted" role="status" data-testid="refund-panel-refreshing">{t("catering.refunds.working")}</p>
+        ))}
+
+      {current && summary.eligiblePayments > 0 &&
         (summary.allKnown && summary.refundableTotalCents !== null ? (
           <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-sm" data-testid="refund-totals">
             <dt className="font-semibold text-co-text">
@@ -601,7 +692,7 @@ export function RefundPanel({
         ) : (
           <p className="text-sm text-co-text-muted" role="status">{t("catering.refunds.totals.not_known")}</p>
         ))}
-      {totals.outsideAppCents > 0 && <p className="text-xs text-co-text-muted">{t("catering.refunds.outside_app", { amount: money(totals.outsideAppCents) })}</p>}
+      {current && totals.outsideAppCents > 0 && <p className="text-xs text-co-text-muted">{t("catering.refunds.outside_app", { amount: money(totals.outsideAppCents) })}</p>}
 
       {openTrigger === "declined" && offered && !formOpen && <p className="text-sm font-semibold text-co-text">{t("catering.refunds.prompt.declined", { amount: money(total) })}</p>}
       {openTrigger === "lost" && offered && !formOpen && <p className="text-sm font-semibold text-co-text">{t("catering.refunds.prompt.lost", { amount: money(total) })}</p>}
@@ -715,7 +806,7 @@ export function RefundPanel({
                 key={row.requestId}
                 data-testid="refund-press-row"
                 data-outcome={row.outcome}
-                className={`text-sm font-semibold ${row.outcome === "created" ? "text-co-confirm-text" : "text-co-warning-text"}`}
+                className={`text-sm font-semibold ${row.outcome === "created" && !createdNoMoney(row) ? "text-co-confirm-text" : "text-co-warning-text"}`}
               >
                 {outcomeText(row)}
               </p>
@@ -725,12 +816,24 @@ export function RefundPanel({
       )}
 
       {notice && <p className="rounded-lg border-2 border-co-success/40 bg-co-success/10 px-3 py-2 text-sm font-semibold text-co-confirm-text">{t(notice)}</p>}
+      {checkWarn?.incomplete && (
+        <p className="text-sm font-semibold text-co-warning-text" role="status" data-testid="refund-check-incomplete">
+          {checkWarn.incomplete.total > 0
+            ? t("catering.refunds.payment.check_incomplete", { n: checkWarn.incomplete.n, total: checkWarn.incomplete.total })
+            : t("catering.refunds.payment.check_none")}
+        </p>
+      )}
+      {checkWarn?.held && (
+        <p className="text-sm font-semibold text-co-cta-text" role="status" data-testid="refund-check-held">
+          {t("catering.refunds.payment.check_held")}
+        </p>
+      )}
       {error && (
         <p className="text-sm font-semibold text-co-cta-text" role="alert" data-testid="refund-error" data-code={error}>
           {t(errorKey(error))}
         </p>
       )}
-      {loadFailed && (
+      {current && loadFailed && (
         <div className="flex flex-wrap items-center gap-2" role="status" data-testid="refund-panel-stale">
           <span className="text-xs font-semibold text-co-warning-text">{t("catering.refunds.unavailable")}</span>
           <button type="button" disabled={locked} onClick={() => void load()} className={BTN_SMALL}>
@@ -739,7 +842,7 @@ export function RefundPanel({
         </div>
       )}
 
-      {summary.payments.filter((p) => p.eligible).map(renderPayment)}
+      {current && summary.payments.filter((p) => p.eligible).map(renderPayment)}
 
       <PasswordModal
         open={stepUpOpen}

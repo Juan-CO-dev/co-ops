@@ -50,6 +50,7 @@
 import "server-only";
 
 import { checkoutSessionParams, encodeForm, stripeEnvSuffix, type CheckoutSessionParamsInput } from "@/lib/stripe/shared";
+import { postOnce, type PostOnceResult } from "@/lib/stripe/post-once";
 
 const CHECKOUT_SESSIONS_URL = "https://api.stripe.com/v1/checkout/sessions";
 
@@ -424,9 +425,14 @@ export async function retrieveCheckoutSession(secretKey: string, sessionId: stri
 //   · POST /v1/refunds — exactly ONE request per call, no retry, redirects never followed (below).
 // A 404 means "THIS key cannot see it" and nothing more (see `retireCheckoutSession`).
 //
-// REDIRECTS ARE NEVER FOLLOWED. A default `fetch` follows a 307 / 308 by RE-SENDING the request, body included, so a
-// POST could be made twice by the transport. The create therefore uses `redirect: "manual"` (a 3xx is a non-2xx
-// answer = unconfirmed) and every GET uses `redirect: "error"` (a 3xx is a failure to ask).
+// THE ONE POST NEVER GOES THROUGH `fetch`. A default `fetch` follows a 307 / 308 by RE-SENDING the request, body
+// included, and — whatever its `redirect` mode — the Fetch standard re-sends a request on a fresh connection after an
+// HTTP 421 Misdirected Request when its body can be replayed (a string body can). Node's fetch (undici) does both;
+// the 421 re-send was reproduced on Node v22.20.0 (Astra, B1 v2 panel P1; tests/stripe-post-once.test.ts). The owner's
+// decision D3 is ONE outbound POST per request, so the create leaves through lib/stripe/post-once.ts (Node's own HTTPS
+// client: one request on a fresh connection, no retry, no redirect followed; a 3xx or a 421 is an answer =
+// unconfirmed). Every GET stays on `fetch` with `redirect: "error"` (a 3xx is a failure to ask; a GET the transport
+// replays changes nothing at Stripe).
 
 const STRIPE_API = "https://api.stripe.com/v1";
 const PAYMENT_INTENT_ID_RE = /^pi_[A-Za-z0-9_]+$/;
@@ -623,7 +629,7 @@ export interface CreateRefundInput {
  * records it as such and never sends again), except `not_sent`, which made no request at all.
  *   created      a 2xx whose body is a well-formed refund (the caller still verifies it is THIS request's: F10)
  *   unparseable  a 2xx whose body is not a well-formed refund
- *   refused      any non-2xx answer, a 3xx included (redirects are not followed)
+ *   refused      any non-2xx answer, a 3xx and a 421 included (never followed, never re-sent)
  *   no_response  the request may have left; no answer came back (`timeout`: the deadline; `network_error`: anything else)
  *   not_sent     refused BEFORE any request (no key, a bad id or amount)
  */
@@ -638,8 +644,8 @@ export type CreateRefundOutcome =
 const idempotencyKeyFor = (requestId: string) => `catering-refund:${requestId}`;
 
 /**
- * Create a refund: EXACTLY ONE `fetch`, no retry loop, `redirect: "manual"`, the request's own Idempotency-Key and
- * `metadata[refund_request_id]`. It never throws for a Stripe or transport problem: the outcome says what happened
+ * Create a refund: EXACTLY ONE `postOnce` (one HTTP request on a fresh connection; no `fetch`, no retry loop, no
+ * redirect followed, no 421 re-send), the request's own Idempotency-Key and `metadata[refund_request_id]`. It never throws for a Stripe or transport problem: the outcome says what happened
  * (above). Stripe: "Treat the outcome of a request that returns `500` as indeterminate" and "If the outcome is still
  * unknown after that window, don't retry with either the old key or a new one" (docs.stripe.com/error-low-level), so
  * the caller never asks again, by any path.
@@ -657,10 +663,11 @@ export async function createRefund(secretKey: string, input: CreateRefundInput, 
     "metadata[quote_id]": input.metadata.quote_id,
     "metadata[payment_id]": input.metadata.payment_id,
   };
-  let res: Response;
+  // THE ONE POST: through `postOnce` (Node's own HTTPS client, a fresh connection), never `fetch` (see the section header).
+  let sent: PostOnceResult;
   try {
-    res = await fetch(`${STRIPE_API}/refunds`, {
-      method: "POST",
+    sent = await postOnce({
+      url: `${STRIPE_API}/refunds`,
       headers: {
         Authorization: `Bearer ${secretKey}`,
         "Content-Type": "application/x-www-form-urlencoded",
@@ -668,26 +675,36 @@ export async function createRefund(secretKey: string, input: CreateRefundInput, 
         "Stripe-Version": apiVersion(),
       },
       body: encodeForm(params),
-      cache: "no-store",
-      redirect: "manual",
-      signal: AbortSignal.timeout(Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 1, 1), STRIPE_REFUND_CALL_MAX_MS)),
+      timeoutMs: Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 1, 1), STRIPE_REFUND_CALL_MAX_MS),
     });
-  } catch (e) {
-    // The request may have reached Stripe: unconfirmed, never "not sent".
-    const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-    return { kind: "no_response", code: timedOut ? "timeout" : "network_error" };
+  } catch {
+    // postOnce rejects only for an argument it refused before any connection; still reported as "may have left",
+    // never as "not sent", so the row stays unconfirmed (the conservative reading).
+    return { kind: "no_response", code: "network_error" };
   }
-  // A browser-style manual redirect is an opaque response with status 0; Node answers the 3xx itself. Both are
-  // non-2xx answers.
-  if (res.type === "opaqueredirect" || res.status < 200 || res.status >= 300) {
-    const json = res.status >= 400 ? ((await res.json().catch(() => null)) as Record<string, unknown> | null) : null;
-    const err = (res.status >= 300 && res.status < 400) || res.type === "opaqueredirect"
-      ? new StripeError(res.status, "redirect_not_followed", "Stripe answered with a redirect")
-      : errorFrom(res.status, json);
-    return { kind: "refused", httpStatus: res.status, code: err.code, message: err.message };
+  // The request may have reached Stripe: unconfirmed, never "not sent".
+  if (sent.kind === "no_response") return { kind: "no_response", code: sent.code };
+  const status = sent.status;
+  const json = parseJsonObject(sent.body);
+  if (status < 200 || status >= 300) {
+    // A 3xx is never followed; a 421 is never re-sent: like every non-2xx, it is an answer = unconfirmed.
+    const err = status >= 300 && status < 400
+      ? new StripeError(status, "redirect_not_followed", "Stripe answered with a redirect")
+      : errorFrom(status, status >= 400 ? json : null);
+    return { kind: "refused", httpStatus: status, code: err.code, message: err.message };
   }
-  const json = (await res.json().catch(() => null)) as unknown;
   const refund = parseStrictRefund(json);
-  if (!refund) return { kind: "unparseable", httpStatus: res.status };
-  return { kind: "created", httpStatus: res.status, refund };
+  if (!refund) return { kind: "unparseable", httpStatus: status };
+  return { kind: "created", httpStatus: status, refund };
+}
+
+/** A body as a JSON object, or null (no body, not JSON, or not an object). */
+function parseJsonObject(body: string | null): Record<string, unknown> | null {
+  if (body === null) return null;
+  try {
+    const v = JSON.parse(body) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }

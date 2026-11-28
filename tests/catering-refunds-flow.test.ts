@@ -179,16 +179,9 @@ async function ctx(f: FlowDb, opts: { slots?: "location" | "both" } = {}): Promi
     }
     await c.onStripe?.(call);
   };
-  vi.stubGlobal("fetch", async (url: unknown, init?: unknown) => {
-    const res = await stripe.fetch(url, init);
-    const i = (init ?? {}) as { method?: string };
-    if (c.bendPost && i.method === "POST" && res.ok) {
-      const body = (await res.json()) as Record<string, unknown>;
-      const bent = c.bendPost(body);
-      return { ...res, json: async () => bent };
-    }
-    return res;
-  });
+  // The fake's `fetch` mounts its `postOnce` transport too (the one POST never goes through `fetch`: B1 v2 fix round).
+  vi.stubGlobal("fetch", stripe.fetch);
+  stripe.bendCreateBody = (body) => (c.bendPost ? c.bendPost(body) : body);
   await live(db, (i) => elapseBoth(db, stripe.world.refunds, i));
   c.baseline = await mainDigest(db);
   current = c;
@@ -310,7 +303,8 @@ describe("1-2 happy path and the duplicate tap", () => {
     expect(posts).toHaveLength(1);
     expect(c.stripe.httpRequests("POST")).toBe(1);
     expect(posts[0]!.idempotencyKey).toBe(`catering-refund:${row.requestId}`);
-    expect(posts[0]!.redirectMode).toBe("manual");
+    expect(posts[0]!.via).toBe("post_once"); // Node's own client via lib/stripe/post-once.ts, never fetch (Astra P1)
+    expect(posts[0]!.redirectMode).toBe("never");
     const form = new URLSearchParams(posts[0]!.body);
     expect(form.get("metadata[refund_request_id]")).toBe(row.requestId);
     expect(form.get("payment_intent")).toBe(p.pi);
@@ -674,6 +668,8 @@ describe("6 each ambiguous answer is UNCONFIRMED with exactly one POST; Check / 
     ["a network error after Stripe executed", (c) => c.stripe.script("create", networkError("after_executing")), null, "network_error"],
     ["a 307 (never followed)", (c) => c.stripe.script("create", redirect(307)), 307, "redirect_not_followed"],
     ["an unparseable 2xx", (c) => c.stripe.script("create", status(200, { object: "refund", id: "re_fake_half" })), 200, "unparseable_2xx"],
+    // B1 v2 fix round (Astra P1): `fetch` would have re-sent the POST after a 421; the one POST goes through postOnce.
+    ["a 421 Misdirected Request (never re-sent)", (c) => c.stripe.script("create", status(421)), 421, "invalid_request_error"],
   ];
 
   it.each(cases)("%s", async (name, arrange, http, code) => {
@@ -874,6 +870,90 @@ describe("9-12 events in between, the budgets, the arm's transport, a multi-paym
     expect(c.stripe.httpRequests("POST")).toBe(0);
   });
 
+  // ── B1 v2 fix round (Opus P2-1): the outcome says only what is KNOWN when F11 does not answer either ──
+  it("10e the arm COMMITTED but its answer was lost, and the one cancel call got no answer either: `state_unknown` (never 'reserved and unarmed'), zero POSTs; the row IS armed", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [30_000]);
+    c.main.onCall = (call) => {
+      if (call.phase === "after" && isRpc(call, "catering_refund_arm")) throw new TypeError("fetch failed");
+      if (call.phase === "before" && isRpc(call, "catering_refund_cancel_unarmed")) throw new TypeError("fetch failed");
+    };
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000)));
+    expect(rows[0]).toMatchObject({ outcome: "state_unknown", posted: false, cause: "arm_unanswered", rowState: null });
+    expect(rpcNames(c.main).filter((n) => n === "catering_refund_cancel_unarmed")).toHaveLength(1);
+    const r0 = await requestRow(c.db, rows[0]!.requestId);
+    expect(r0.status).toBe("pending");
+    expect(r0.create_armed_at).not.toBeNull(); // armed in the database: nothing will clear it by itself
+    const audit = (await auditOf(c.db, rows[0]!.requestId)).find((a) => a.action === "catering.refund.stripe_result");
+    expect(audit?.metadata).toMatchObject({ outcome: "state_unknown", posted: false, cause: "arm_unanswered" });
+    expect(c.stripe.httpRequests("POST")).toBe(0);
+  });
+
+  it("10f no arm was asked (less than 35 s left) and the cancel call got no answer: `cancel_failed` (the row is known unarmed), zero POSTs", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [30_000]);
+    c.main.onCall = (call) => {
+      if (call.phase === "before" && isRpc(call, "catering_refund_cancel_unarmed")) throw new TypeError("fetch failed");
+    };
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000), { deadlineMs: Date.now() + 30_000 }));
+    expect(rows[0]).toMatchObject({ outcome: "cancel_failed", posted: false, cause: "deadline" });
+    expect(rpcNames(c.main)).not.toContain("catering_refund_arm");
+    const r0 = await requestRow(c.db, rows[0]!.requestId);
+    expect(r0).toMatchObject({ status: "pending", create_armed_at: null });
+    expect(c.stripe.httpRequests("POST")).toBe(0);
+  });
+
+  it("10g an arm that ANSWERED a refusal (figures_stale) and a cancel with no answer: `cancel_failed`, zero POSTs", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [30_000]);
+    c.main.rpc.catering_refund_arm = () => ({ data: { result: "figures_stale", status: "pending", armed: false }, error: null });
+    c.main.onCall = (call) => {
+      if (call.phase === "before" && isRpc(call, "catering_refund_cancel_unarmed")) throw new TypeError("fetch failed");
+    };
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000)));
+    expect(rows[0]).toMatchObject({ outcome: "cancel_failed", posted: false, cause: "figures_stale" });
+    expect(c.stripe.httpRequests("POST")).toBe(0);
+  });
+
+  // ── B1 v2 fix round (GLM part 5 P3): the post-arm credential check compares the MODE too ──
+  it("10h the arm's recorded livemode is not the read's (hook rewrites the arm answer): armed_unsent, credential_mismatch, zero POSTs", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [30_000]);
+    const real = c.client();
+    c.main.rpc.catering_refund_arm = async (args) => {
+      const a = await real.sb.rpc("catering_refund_arm", args);
+      const data = a.data as Record<string, unknown> | null;
+      if (data && data.result === "armed") data.livemode = !(data.livemode as boolean);
+      return { data, error: a.error as never };
+    };
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000)));
+    expect(rows[0]).toMatchObject({ outcome: "armed_unsent", posted: false, cause: "credential_mismatch", rowState: { status: "pending", armed: true } });
+    expect(c.stripe.httpRequests("POST")).toBe(0);
+  });
+
+  // ── B1 v2 fix round (GLM part 5 P2): a 2xx whose refund Stripe reports `failed` is bound, and SAYS so ──
+  it("10i a 2xx whose refund status is `failed`: outcome created (bound, as planned), refundStatus `failed`, the audit row carries refund_status", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [30_000]);
+    c.stripe.world.opts.createStatus = "failed";
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000)));
+    expect(rows[0]).toMatchObject({ outcome: "created", posted: true, httpStatus: 200, refundStatus: "failed" });
+    expect((await requestRow(c.db, rows[0]!.requestId)).status).toBe("submitted");
+    const audit = (await auditOf(c.db, rows[0]!.requestId)).find((a) => a.action === "catering.refund.stripe_result");
+    expect(audit?.metadata).toMatchObject({ outcome: "created", refund_status: "failed" });
+    expect(c.stripe.httpRequests("POST")).toBe(1);
+  });
+
+  it("10j a row that did not POST, and a POST with no 2xx, carry refundStatus null; a succeeded one carries `succeeded`", async () => {
+    const c = await ctx(f);
+    const o = await order(c, [10_000, 20_000]);
+    c.stripe.script("create", status(500));
+    const rows = pressed(await press(c, o.quote, body(30_000, 30_000)));
+    expect(rows.map((r) => [r.outcome, r.refundStatus])).toEqual([["unconfirmed", null], ["never_sent", null]]);
+    const o2 = await order(c, [5_000]);
+    expect(pressed(await press(c, o2.quote, body(5_000, 5_000)))[0]).toMatchObject({ outcome: "created", refundStatus: "succeeded" });
+  });
+
   it("11a a multi-payment press whose first POST is ambiguous: the second row is cancelled; one POST", async () => {
     const c = await ctx(f);
     const o = await order(c, [10_000, 20_000]);
@@ -1008,6 +1088,40 @@ describe("13 [R6] [T5] release with two permitted accounts; each finding; releas
     await refused(attachRefund(mooOf(c), o.quote, req, { refundId: "re_fake_absent_1", note: null }), 409, "credential_changed");
     expect((await kit.stateRow(c.db, p.id))?.credential_fp).toBe(credentialFingerprint(KEY_LOC_ROTATED));
     expect(await requestRow(c.db, req)).toMatchObject({ status: "pending", stripe_refund_id: null });
+    expect(c.stripe.httpRequests("POST")).toBe(1);
+  });
+
+  it("B1 v2 fix round: the key rotated, and a read through the NEW key finds the matching refund: NOT bound, HELD (`credential_changed`); Check Stripe returns it per payment; the MoO's view says credentialChanged with the ARM's own values", async () => {
+    const c = await ctx(f);
+    c.armOffsetSec = 1; // created after the arm: a candidate for the automatic bind
+    const o = await order(c, [30_000]);
+    const p = o.pays[0]!;
+    // The POST executed at Stripe, the answer was lost, and the lists do not show the refund until the key rotated.
+    const add = c.stripe.world.addRefund;
+    c.stripe.world.addRefund = (r) => {
+      const made = add(r);
+      c.stripe.world.hidden.add(made.id);
+      return made;
+    };
+    c.stripe.script("create", networkError("after_executing"));
+    const rows = pressed(await press(c, o.quote, body(10_000, 30_000)));
+    const req = rows[0]!.requestId;
+    expect(rows[0]).toMatchObject({ outcome: "unconfirmed", posted: true });
+    const refund = c.stripe.world.refunds.find((x) => x.paymentIntentId === p.pi)!;
+    expect(refund.metadata.refund_request_id).toBe(req);
+    c.stripe.world.hidden.clear();
+    c.stripe.rotateKey(KEY_LOC, KEY_LOC_ROTATED);
+    vi.stubEnv("STRIPE_SECRET_KEY__S1", KEY_LOC_ROTATED);
+    h.sb = c.client().sb;
+    const checks = await checkRefunds(gmOf(c), o.quote);
+    expect(checks).toEqual([{ paymentId: p.id, result: "complete", reason: null, bound: 0, held: [{ requestId: req, refundId: refund.id, reason: "credential_changed" }] }]);
+    expect(await requestRow(c.db, req)).toMatchObject({ status: "pending", stripe_refund_id: null });
+    h.sb = c.client().sb;
+    const view = (await loadRefundSummary(mooOf(c), o.quote)).requests.find((r) => r.id === req)!;
+    expect(view).toMatchObject({ credentialChanged: true, armAccountSlot: "location", armLivemode: false, armCredentialFp: credentialFingerprint(KEY_LOC) });
+    h.sb = c.client().sb;
+    const gmView = (await loadRefundSummary(gmOf(c), o.quote)).requests.find((r) => r.id === req)!;
+    expect(gmView).toMatchObject({ armCredentialFp: null, armAccountSlot: null, credentialChanged: false }); // not a releaser
     expect(c.stripe.httpRequests("POST")).toBe(1);
   });
 });

@@ -58,8 +58,18 @@ const req = (over: Record<string, unknown> = {}) => ({
   id: R1, status: "pending", armed: true, amount_cents: 5000, reason_code: "customer_cancelled", trigger: "panel", requested_by: U,
   requested_at: "2026-11-27T09:00:00Z", armed_at: "2026-11-27T09:00:05Z", releasable_at: "2026-11-28T09:00:05Z", stripe_refund_id: null,
   last_error_code: null, resolved_by: null, resolved_at: null, settled_at: null, arm_account_slot: "location", arm_livemode: false,
-  legacy: false, ...over,
+  arm_credential_fp: "0123456789abcdef", credential_changed: false, legacy: false, ...over,
 });
+/**
+ * Sets the arm's fingerprint and the "key changed" flag on the request VIEW directly, so a panel test can state the
+ * view it renders without building the payment facts behind it. (How the mapper derives `credentialChanged` from the
+ * arm's and the payment's credential is proven in tests/catering-refunds-shared.test.ts.)
+ */
+type ArmView = { armCredentialFp: string | null; credentialChanged: boolean };
+function withArm(s: RefundSummary, id: string, f: ArmView): RefundSummary {
+  for (const p of s.payments) for (const r of p.requests) if (r.id === id) Object.assign(r, f);
+  return s;
+}
 const ref = (over: Record<string, unknown> = {}) => ({
   refund_id: "re_test_panel_1", amount_cents: 5000, currency: "usd", status: "succeeded", previous_status: null, status_changed_at: null,
   created_at: "2026-11-27T09:00:06Z", request_id: null, names_request: false, kind: "none", attachable_to: null, ...over,
@@ -327,8 +337,7 @@ describe("the refund form and one press", () => {
 });
 
 describe("resolve an unconfirmed refund (release roles)", () => {
-  const unconfirmed = (over: Record<string, unknown> = {}, payOver: Record<string, unknown> = {}, o: Parameters<typeof summary>[1] = {}) =>
-    summary([pay({ blocked: true, requests: [req(over)], ...payOver })], { canRelease: true, ...o });
+  const unconfirmed = unconfirmedWith;
 
   it("names the account and the mode and the fingerprint; nothing is pre-selected; 'could not tell' sends nothing", async () => {
     const r = routes((url) => (url === SUMMARY_URL ? reply(200, { summary: unconfirmed() }) : undefined));
@@ -461,7 +470,9 @@ describe("resolve an unconfirmed refund (release roles)", () => {
 
   it("while a release waits for the password nothing else is requested (Check Stripe is held), and the unlock goes straight to the release", async () => {
     // P1 has the unconfirmed request; P2 is dirty, so a "Check Stripe now" button is on the page.
-    const s = summary([pay({ blocked: true, requests: [req()] }), pay({ payment_id: P2, kind: "balance", state: "dirty", known: false, payment_intent: "pi_test_panel_2" })], { canRelease: true, total: null });
+    const s = withArm(
+      summary([pay({ blocked: true, requests: [req()] }), pay({ payment_id: P2, kind: "balance", state: "dirty", known: false, payment_intent: "pi_test_panel_2" })], { canRelease: true, total: null }),
+      R1, { armCredentialFp: "0123456789abcdef", credentialChanged: false });
     let releases = 0;
     const r = routes((url, method) => {
       if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
@@ -508,6 +519,220 @@ describe("loading", () => {
     expect(gets).toBe(2);
   });
 });
+
+// ── The v2 fix round (post-build panel findings); each test names the finding it answers ─────────────────
+describe("v2 fix round", () => {
+  const pressRow = (o: Record<string, unknown>) => ({
+    requestId: R1, paymentId: P1, amountCents: 10000, outcome: "created", posted: true, cause: null, stripeRefundId: "re_test_made",
+    accountSlot: "location", httpStatus: 200, rowState: null, alreadyBound: false, refundStatus: "succeeded", ...o,
+  });
+  async function confirmFull() {
+    fireEvent.click(await screen.findByText(EN["catering.refunds.start"]!));
+    fireEvent.click(await screen.findByText(EN["catering.refunds.review"]!));
+    fireEvent.click(await screen.findByText(fill(EN["catering.refunds.confirm_button"]!, { amount: formatCents(30000, "en") })));
+  }
+  async function pressWith(rows: unknown[]) {
+    routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: summary([pay()]) });
+      if (url === SUMMARY_URL && method === "POST") return reply(200, { result: { kind: "pressed", rows }, summary: summary([pay({ state: "dirty", known: false })], { total: null }) });
+      return undefined;
+    });
+    renderPanel();
+    await confirmFull();
+    await screen.findByTestId("refund-press");
+    return screen.getAllByTestId("refund-press-row");
+  }
+  const twoDirty = () => summary([
+    pay({ state: "dirty", known: false, last_attempt_result: null }),
+    pay({ payment_id: P2, kind: "balance", state: "dirty", known: false, payment_intent: "pi_test_panel_2", last_attempt_result: null }),
+  ], { total: null });
+  async function checkAnswered(checks: unknown[]) {
+    const s = twoDirty();
+    routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
+      if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, { checks, summary: s });
+      return undefined;
+    });
+    renderPanel();
+    fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+  }
+
+  it("Fable P2-2 / Astra P2-5: a 200 whose every check is record_failed is a WARNING, never 'Stripe was checked'", async () => {
+    await checkAnswered([
+      { paymentId: P1, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+      { paymentId: P2, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+    ]);
+    const warn = await screen.findByTestId("refund-check-incomplete");
+    expect(warn.textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { n: "2", total: "2" }));
+    expect(EN["catering.refunds.payment.check_incomplete"]).toBe("The check did not finish for {n} of {total} payments. Nothing was changed. Try again in a few minutes; if it stays, tell CC.");
+    expect(screen.queryByText(EN["catering.refunds.payment.check_done"]!)).toBeNull();
+  });
+
+  it("Fable P2-2 / Astra P2-5: a mixed check names how many did not finish and does not claim success", async () => {
+    await checkAnswered([
+      { paymentId: P1, result: "complete", reason: null, bound: 0, held: [] },
+      { paymentId: P2, result: "not_complete", reason: "owner_conflict", bound: 0, held: [] },
+    ]);
+    expect((await screen.findByTestId("refund-check-incomplete")).textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { n: "1", total: "2" }));
+    expect(screen.queryByText(EN["catering.refunds.payment.check_done"]!)).toBeNull();
+  });
+
+  it("Fable P2-2 / Astra P2-5: a check that held a candidate (the key changed) says so and tells CC", async () => {
+    await checkAnswered([
+      { paymentId: P1, result: "complete", reason: null, bound: 0, held: [{ requestId: R1, refundId: "re_test_held", reason: "credential_changed" }] },
+      { paymentId: P2, result: "complete", reason: null, bound: 0, held: [] },
+    ]);
+    expect((await screen.findByTestId("refund-check-held")).textContent).toBe(
+      "Stripe has a refund that matches a request here, but this shop's Stripe key changed since it was sent. It cannot be linked here. Tell CC.");
+    expect(screen.queryByTestId("refund-check-incomplete")).toBeNull();
+  });
+
+  it("Fable P2-2: a payment whose last read did not finish shows the reason CODE verbatim, and no amount (en and es)", async () => {
+    for (const lang of ["en", "es"] as const) {
+      const s = summary([pay({ state: "dirty", known: false, last_attempt_result: "owner_conflict" })], { total: null });
+      routes((url) => (url === SUMMARY_URL ? reply(200, { summary: s }) : undefined));
+      const { container } = renderPanel(lang);
+      const line = await screen.findByTestId("refund-last-check");
+      const dict = lang === "en" ? EN : ES;
+      expect(line.textContent).toBe(fill(dict["catering.refunds.payment.last_check_failed"]!, { code: "owner_conflict" }));
+      expect(line.textContent).toContain("owner_conflict");
+      expect(container.textContent ?? "").not.toMatch(NO_MONEY);
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+    // A finished read (or none yet) adds no line.
+    routes((url) => (url === SUMMARY_URL ? reply(200, { summary: summary([pay({ state: "dirty", known: false, last_attempt_result: "complete" })], { total: null }) }) : undefined));
+    renderPanel();
+    await screen.findByTestId("refund-check-now");
+    expect(screen.queryByTestId("refund-last-check")).toBeNull();
+  });
+
+  it("Astra P2-4: a failed refresh after a press withdraws every figure and the form; Reload (a GET) restores them", async () => {
+    let gets = 0;
+    const r = routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") {
+        gets += 1;
+        return gets === 2 ? reply(500, { code: "generic" }) : reply(200, { summary: summary([pay()]) });
+      }
+      if (url === SUMMARY_URL && method === "POST") return reply(200, { result: { kind: "pressed", rows: [pressRow({})] }, summary: null });
+      return undefined;
+    });
+    renderPanel();
+    await confirmFull();
+    const gone = await screen.findByTestId("refund-panel-withdrawn");
+    expect(gone.textContent).toContain("The figures could not be refreshed after that action. Reload the page before you do anything else.");
+    expect(screen.queryByTestId("refund-totals")).toBeNull();
+    expect(screen.queryAllByTestId("refund-payment")).toHaveLength(0);
+    expect(screen.queryByTestId("refund-form")).toBeNull();
+    expect(screen.queryByText(EN["catering.refunds.start"]!)).toBeNull();
+    // What the press did stays (it is the answer to the action, not a figure from before it); nothing else has an amount.
+    const panel = screen.getByTestId("refund-panel").textContent ?? "";
+    const pressText = screen.getByTestId("refund-press").textContent ?? "";
+    expect(panel.replace(pressText, "")).not.toMatch(NO_MONEY);
+    const before = r.bodies.length;
+    fireEvent.click(screen.getByTestId("refund-reload"));
+    expect(await screen.findByTestId("refund-totals")).toBeTruthy();
+    expect(screen.queryByTestId("refund-panel-withdrawn")).toBeNull();
+    expect(r.log.at(-1)).toBe(`GET ${SUMMARY_URL}`);
+    expect(r.bodies.length).toBe(before);
+    expect(gets).toBe(3);
+  });
+
+  it("Astra P2-4: a check answered with no summary and a failed reload withdraws the OTHER payment's known figures too", async () => {
+    const s = summary([pay(), pay({ payment_id: P2, kind: "balance", state: "dirty", known: false, payment_intent: "pi_test_panel_2" })], { total: null });
+    let gets = 0;
+    routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") return ++gets === 1 ? reply(200, { summary: s }) : reply(503, { code: "refunds_unavailable" });
+      if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, { checks: [{ paymentId: P2, result: "complete", reason: null, bound: 0, held: [] }], summary: null });
+      return undefined;
+    });
+    const { container } = renderPanel();
+    expect((await screen.findAllByTestId("refund-payment"))[0]!.textContent).toContain(formatCents(30000, "en"));
+    fireEvent.click(screen.getByTestId("refund-check-now"));
+    await screen.findByTestId("refund-panel-withdrawn");
+    expect(screen.queryAllByTestId("refund-payment")).toHaveLength(0);
+    expect(container.textContent ?? "").not.toMatch(NO_MONEY);
+  });
+
+  it("Astra P2-3 + Opus P3-7: the resolve steps name the ARM's account, mode and fingerprint, not the payment's latest read", async () => {
+    const s = unconfirmedWith(
+      { arm_account_slot: "location", arm_livemode: false, arm_credential_fp: "0123456789abcdef" },
+      { account_slot: "default", livemode: true, credential_fp: "fedcba9876543210" },
+    );
+    routes((url) => (url === SUMMARY_URL ? reply(200, { summary: s }) : undefined));
+    renderPanel();
+    const box = await screen.findByTestId("refund-resolve");
+    expect(within(box).getByTestId("refund-resolve-where").textContent).toContain("It is in this shop's own Stripe account, in test mode.");
+    expect(within(box).getByTestId("refund-resolve-fp").textContent).toBe(fill(EN["catering.refunds.resolve.fingerprint"]!, { fp: "0123456789abcdef" }));
+    expect(box.textContent).not.toContain("fedcba9876543210");
+  });
+
+  it("Astra P2-3 + Opus P3-7: credentialChanged hides BOTH forms and shows only the tell-CC line", async () => {
+    const s = unconfirmedWith({ credential_changed: true }, { refunds: [ref({ refund_id: "re_test_mine", kind: "candidate", names_request: true, request_id: R1, attachable_to: R1 })] });
+    routes((url) => (url === SUMMARY_URL ? reply(200, { summary: s }) : undefined));
+    renderPanel();
+    expect((await screen.findByTestId("refund-resolve-legacy")).textContent).toBe(
+      "The Stripe key for this shop changed since this refund was sent. It cannot be resolved here. Tell CC.");
+    expect(screen.queryByTestId("refund-resolve")).toBeNull();
+    expect(screen.queryByTestId("refund-attach")).toBeNull();
+    expect(screen.queryByTestId("refund-release")).toBeNull();
+    expect(screen.queryAllByRole("radio")).toHaveLength(0);
+  });
+
+  it("Opus P2-1: state_unknown and cancel_failed each say only what is true (en and es exist)", async () => {
+    const out = await pressWith([
+      pressRow({ outcome: "state_unknown", posted: false, cause: "arm_unanswered", stripeRefundId: null, httpStatus: null, refundStatus: null }),
+      pressRow({ requestId: R2, amountCents: 8000, outcome: "cancel_failed", posted: false, cause: "deadline", stripeRefundId: null, httpStatus: null, refundStatus: null }),
+    ]);
+    expect(out[0]!.textContent).toBe(`${formatCents(10000, "en")}: this press did not send it, but its state could not be read back. Check the list below before you do anything else.`);
+    expect(out[1]!.textContent).toBe(`${formatCents(8000, "en")}: not sent. It is reserved but was never armed; the reservation clears by itself within 15 minutes.`);
+    for (const k of ["catering.refunds.outcome.state_unknown", "catering.refunds.outcome.cancel_failed"]) expect(ES[k], k).toBeTruthy();
+    expect(out.filter((x) => x.className.includes("text-co-confirm-text"))).toHaveLength(0);
+  });
+
+  it("GLM part 5 P2: a created refund Stripe reports failed or canceled is NOT green and says no money was returned", async () => {
+    const out = await pressWith([
+      pressRow({ refundStatus: "failed" }),
+      pressRow({ requestId: R2, amountCents: 8000, stripeRefundId: "re_test_cx", refundStatus: "canceled" }),
+      pressRow({ requestId: "00000000-0000-4000-8000-0000000000e3", amountCents: 7000, stripeRefundId: "re_test_ok", refundStatus: "pending" }),
+    ]);
+    expect(out[0]!.textContent).toBe(`${formatCents(10000, "en")}: Stripe created the refund but reports it ${EN["catering.refunds.stripe_status.failed"]}. No money was returned. Tell CC.`);
+    expect(out[1]!.textContent).toBe(fill(EN["catering.refunds.outcome.created_no_money"]!, { amount: formatCents(8000, "en"), status: EN["catering.refunds.stripe_status.canceled"]! }));
+    expect(out[2]!.textContent).toBe(fill(EN["catering.refunds.outcome.created"]!, { amount: formatCents(7000, "en"), refund: "re_test_ok" }));
+    expect(out.map((x) => x.className.includes("text-co-confirm-text"))).toEqual([false, false, true]);
+  });
+
+  it("lead fix 6: catering.refunds.error.payment_not_eligible has its text in en and es", () => {
+    expect(EN["catering.refunds.error.payment_not_eligible"]).toBe("This payment can no longer be refunded here. Tell CC.");
+    expect(ES["catering.refunds.error.payment_not_eligible"]).toBe("Este pago ya no se puede reembolsar aquí. Avísale a CC.");
+  });
+
+  it("Fable P3-7: 'it succeeded' on a payment that is not known shows Check Stripe, never the attach list or an amount", async () => {
+    const s = unconfirmedWith({}, {
+      state: "dirty", known: false,
+      refunds: [ref({ refund_id: "re_test_mine", kind: "candidate", names_request: true, request_id: R1, attachable_to: R1 })],
+    }, { total: null });
+    routes((url) => (url === SUMMARY_URL ? reply(200, { summary: s }) : undefined));
+    renderPanel();
+    const box = await screen.findByTestId("refund-resolve");
+    fireEvent.click(within(box).getByLabelText(EN["catering.refunds.resolve.finding.request_succeeded"]!));
+    expect(within(box).queryByTestId("refund-attach")).toBeNull();
+    expect(within(box).queryByTestId("refund-attach-none")).toBeNull();
+    const unknown = within(box).getByTestId("refund-attach-unknown");
+    expect(unknown.textContent).toContain(EN["catering.refunds.payment.checking"]);
+    expect(within(unknown).getByTestId("refund-attach-check").textContent).toBe(EN["catering.refunds.payment.check_now"]);
+    expect(box.textContent ?? "").not.toMatch(NO_MONEY);
+  });
+});
+
+/** An unconfirmed request on one payment, release role, with the arm fields on the view (see `withArm`). */
+function unconfirmedWith(over: Record<string, unknown> = {}, payOver: Record<string, unknown> = {}, o: Parameters<typeof summary>[1] = {}): RefundSummary {
+  const raw = req(over);
+  return withArm(summary([pay({ blocked: true, requests: [raw], ...payOver })], { canRelease: true, ...o }), String(raw.id), {
+    armCredentialFp: raw.legacy === true ? null : (raw.arm_credential_fp as string | null),
+    credentialChanged: raw.credential_changed === true,
+  });
+}
 
 describe("LeadRefundBanner", () => {
   const banner = (on = true) => render(wrap(jsx(RefundsSwitch, { on, children: jsx(LeadRefundBanner, { leadId: L, phase: "lost" }) })));
@@ -609,7 +834,7 @@ describe("i18n", () => {
 const OUTCOMES = [
   "created", "unconfirmed", "answer_mismatch", "answer_conflict", "answered_after_release", "already_bound_unconfirmed_answer", "closed",
   "finish_not_armed", "finish_state_changed", "finish_not_found", "finish_unrecorded", "never_sent", "not_armable", "armed_unsent",
-  "cancel_failed", "row_not_found",
+  "cancel_failed", "state_unknown", "row_not_found",
 ];
 const CAUSES = ["deadline", "payment_intent_changed", "figures_stale", "deadline_passed", "arm_unanswered", "stopped", "credential_mismatch", "not_sent_by_client", "unknown"];
 const FAMILIES: Record<string, readonly string[]> = {

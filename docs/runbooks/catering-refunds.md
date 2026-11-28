@@ -311,6 +311,16 @@ figure for 5 minutes. Look at the list first. If it shows a refund in progress, 
 Do not refund it again. Its amount stays held. No other refund can be made on that payment until it is resolved. The
 sweep and Check Stripe keep looking for it, and bind it by themselves when they find it.
 
+**A definite Stripe refusal is unconfirmed too.** Every answer that is not a success carrying our refund counts as
+unconfirmed, even a plain refusal such as "this charge is already refunded" (DR4: a status code does not prove the
+request was not executed). Such a request blocks its payment until a MoO or the owner releases it after 24 h with the
+finding from Stripe's log (below). That wait is by design.
+
+**How the one request leaves.** The refund request leaves through Node's own HTTPS client on a fresh connection, never
+through `fetch`: under the Fetch standard, `fetch` sends a request again on a new connection after an HTTP 421
+Misdirected Request answer (verified locally on Node 22; this is the Fetch standard's behaviour, not a Stripe fact). So
+one press can never send the same request twice. A 421, a redirect or any other non-success answer is unconfirmed.
+
 **Resolving it (MoO with a membership at the shop, Owner or CGS; a fresh password).**
 
 1. The panel names the Stripe account (this shop's own, or the shared one) and the mode (live or test). Open the
@@ -339,7 +349,12 @@ Only CC can resolve these:
 
 - **The panel says the Stripe key for this shop changed since the refund was sent** (`credential_changed`). Nobody can
   release or attach it in the app: tell CC.
-- **An armed request whose payment stopped being eligible** has only the CC exit.
+- **An armed request whose payment stopped being eligible** has only the CC exit. Release and Attach refuse it with
+  `payment_not_eligible` ("This payment can no longer be refunded here. Tell CC."): only CC resolves it.
+- **Rotating a shop's Stripe key strands every open unconfirmed request of that shop.** After the rotation, release,
+  attach AND the automatic bind all stop for those requests (`credential_changed`; a read that finds the matching
+  refund holds it instead of binding it, and the panel says the key changed: tell CC). Resolve every open unconfirmed
+  request BEFORE rotating a key, or tell CC before you rotate.
 - A row the old sender attempted before 0359 carries no key record and is refused the same way: tell CC.
 
 A real second refund is a new request, made with a new press, after the first is resolved.

@@ -10,8 +10,12 @@
 //
 // Not claimed (`busy`, `observe_not_recorded`): `{ skipped: reason }`, no heartbeat (the house norm for a skip).
 // Schema missing (0359 not applied): 503 + `cron.failure`. Any other failure of the claim itself: 500 + `cron.failure`.
-// Otherwise one `cron.success` heartbeat (job `catering-refund-sweep`) with COUNTS ONLY: never a payment, request,
-// refund, charge or PaymentIntent id. The heartbeat goes through the house `audit()` helper, which keys the job by
+// Otherwise one heartbeat (job `catering-refund-sweep`) with COUNTS ONLY: never a payment, request, refund, charge or
+// PaymentIntent id. It is `cron.success` ONLY when the pass end was stamped (F18 answered `ended`). When it was NOT
+// (F18 answered `superseded`, or failed: Astra P2-6) the heartbeat is `cron.failure` with `error: "pass_end_not_stamped"`
+// and the same counts, and the answer is HTTP 200 `{ ok: false, error: "pass_end_not_stamped", counts }`: 200 because
+// the run itself did not crash (its reads are recorded; nothing is retried by Vercel either way), `ok: false` and the
+// failure heartbeat because no finished pass was recorded, so nothing may read the run as one. The heartbeat goes through the house `audit()` helper, which keys the job by
 // `metadata.job` and needs no registry entry (as fact-build's does).
 import { type NextRequest } from "next/server";
 import { cronAuthStatus } from "@/lib/cron-auth";
@@ -64,6 +68,14 @@ export async function GET(req: NextRequest) {
   }
   if (!counts.claimed) return jsonOk({ skipped: counts.reason ?? "not_claimed" });
   const metadata = heartbeat(counts);
+  if (!counts.passEndStamped) {
+    // [T6] / Astra P2-6: no finished pass was recorded, so this run is never reported as a success.
+    await audit({
+      actorId: null, actorRole: null, action: "cron.failure", resourceTable: "cron", resourceId: null,
+      metadata: { ...metadata, error: "pass_end_not_stamped" }, ipAddress: null, userAgent: null,
+    });
+    return jsonOk({ ok: false, error: "pass_end_not_stamped", counts: metadata });
+  }
   await audit({
     actorId: null, actorRole: null, action: "cron.success", resourceTable: "cron", resourceId: null,
     metadata, ipAddress: null, userAgent: null,

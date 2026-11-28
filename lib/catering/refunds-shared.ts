@@ -308,6 +308,8 @@ export const REFUND_ERROR_CODES = [
   "refund_candidates",
   "not_attachable",
   "refund_not_attachable",
+  /** A release / attach on a payment that is no longer refundable Stripe money with a PaymentIntent: only CC. */
+  "payment_not_eligible",
   "generic",
 ] as const;
 export type RefundErrorCode = (typeof REFUND_ERROR_CODES)[number];
@@ -358,6 +360,7 @@ export const REFUND_RPC_REFUSALS: Readonly<Record<RefundRaisingRpc, Readonly<Rec
     credential_changed: { status: 409, code: "credential_changed" },
     wrong_account: { status: 409, code: "wrong_account" },
     refund_candidates: { status: 409, code: "refund_candidates" },
+    payment_not_eligible: { status: 409, code: "payment_not_eligible" },
   },
   attach: {
     invalid_request: { status: 400, code: "invalid_request" },
@@ -368,6 +371,7 @@ export const REFUND_RPC_REFUSALS: Readonly<Record<RefundRaisingRpc, Readonly<Rec
     figures_stale: { status: 409, code: "figures_stale" },
     credential_changed: { status: 409, code: "credential_changed" },
     refund_not_attachable: { status: 409, code: "refund_not_attachable" },
+    payment_not_eligible: { status: 409, code: "payment_not_eligible" },
   },
 };
 
@@ -447,9 +451,21 @@ export interface RefundRequestView {
   resolvedByName: string | null;
   resolvedAt: string | null;
   settledAt: string | null;
-  /** The credential slot and mode the arm recorded [T5] (null when not armed). */
+  /**
+   * The credential slot, mode and fingerprint the ARM recorded [T5] (null when not armed). Shown only to a viewer who
+   * may release (`canRelease`); null for everyone else (Opus P3-3 / Fable P3-8: data minimisation). The resolve text
+   * names THESE (where the POST went), never the payment's latest read (Astra P2-3).
+   */
   armAccountSlot: RefundAccountSlot | null;
   armLivemode: boolean | null;
+  armCredentialFp: string | null;
+  /**
+   * The arm recorded a credential, and the payment's last complete read (its slot / mode / fingerprint) went through
+   * ANOTHER one: release, attach and the automatic bind all refuse this request (`credential_changed` / held) — tell CC.
+   * False when there is nothing to compare (not armed, a legacy row, no complete read yet) and for a viewer who may not
+   * release (the inputs are withheld from them).
+   */
+  credentialChanged: boolean;
   /** Armed by 0357's retired sender (no credential fingerprint): only a read can bind it; a person's exit goes to CC. */
   legacy: boolean;
 }
@@ -460,7 +476,10 @@ export interface RefundPaymentView {
   status: string;
   amountCents: number;
   paidAt: string | null;
-  /** The PaymentIntent (only for an eligible payment): what a person opens in Stripe to resolve a request. */
+  /**
+   * The PaymentIntent (only for an eligible payment): what a person opens in Stripe to resolve a request. Only for a
+   * viewer who may release (`canRelease`); null for everyone else (data minimisation).
+   */
   paymentIntentId: string | null;
   /** A Stripe-paid row with a PaymentIntent (F3 `o_eligible`). A hand-marked payment is refunded outside the app. */
   eligible: boolean;
@@ -478,7 +497,10 @@ export interface RefundPaymentView {
   stripeWhole: boolean | null;
   /** Known, and main's `refunded` status disagrees with Stripe's mirror (B1 never corrects it, D1). */
   disagrees: boolean;
-  /** The slot, mode and credential fingerprint of the last complete read (where a person must look) [T5]. */
+  /**
+   * The slot, mode and credential fingerprint of the last complete read [T5]. Only for a viewer who may release
+   * (`canRelease`); null for everyone else (Opus P3-3 / Fable P3-8). Where the POST went is the REQUEST's arm values.
+   */
   accountSlot: RefundAccountSlot | null;
   livemode: boolean | null;
   credentialFp: string | null;
@@ -572,12 +594,18 @@ export interface RefundSummaryMapOptions {
  */
 export function refundSummaryFromRpc(raw: unknown, opts: RefundSummaryMapOptions): RefundSummary | null {
   const root = asObj(raw);
+  // Credential facts and the PaymentIntent go only to a viewer who may resolve (release / attach) [data minimisation].
+  const forReleaser = <T>(v: T | null): T | null => (opts.canRelease ? v : null);
   const q = asArr(root.quotes).map(asObj).find((x) => typeof x.quote_id === "string" && x.quote_id.toLowerCase() === opts.quoteId.toLowerCase());
   if (!q) return null;
   const name = (id: string | null) => (id && opts.names ? opts.names[id] ?? null : null);
   const allRequests: RefundRequestView[] = [];
   const payments: RefundPaymentView[] = asArr(q.payments).map(asObj).map((p) => {
     const state = oneOf(REFUND_PAYMENT_STATES, p.state) ?? "paused";
+    // The payment's last complete read (unmasked here; masked on the way out).
+    const readSlot = oneOf(REFUND_ACCOUNT_SLOTS, p.account_slot);
+    const readLivemode = boolOrNull(p.livemode);
+    const readFp = str(p.credential_fp);
     const known = state === "known" && bool(p.known);
     const fig = (v: unknown) => (known ? cents(v) : null);
     const requests: RefundRequestView[] = asArr(p.requests).map(asObj).map((r) => {
@@ -589,6 +617,11 @@ export function refundSummaryFromRpc(raw: unknown, opts: RefundSummaryMapOptions
       const view = statusKnown ? requestView({ status, armed, stripeRefundId, lastErrorCode }) : "closed";
       const requestedBy = str(r.requested_by);
       const resolvedBy = str(r.resolved_by);
+      const armSlot = oneOf(REFUND_ACCOUNT_SLOTS, r.arm_account_slot);
+      const armLivemode = boolOrNull(r.arm_livemode);
+      const armFp = str(r.arm_credential_fp);
+      const credentialChanged = opts.canRelease && armFp !== null && readFp !== null
+        && (armFp !== readFp || armSlot !== readSlot || armLivemode !== readLivemode);
       return {
         id: String(r.id ?? ""),
         paymentId: String(p.payment_id ?? ""),
@@ -609,8 +642,10 @@ export function refundSummaryFromRpc(raw: unknown, opts: RefundSummaryMapOptions
         resolvedByName: name(resolvedBy),
         resolvedAt: str(r.resolved_at),
         settledAt: str(r.settled_at),
-        armAccountSlot: oneOf(REFUND_ACCOUNT_SLOTS, r.arm_account_slot),
-        armLivemode: boolOrNull(r.arm_livemode),
+        armAccountSlot: forReleaser(armSlot),
+        armLivemode: forReleaser(armLivemode),
+        armCredentialFp: forReleaser(armFp),
+        credentialChanged,
         legacy: bool(r.legacy),
       };
     });
@@ -635,7 +670,7 @@ export function refundSummaryFromRpc(raw: unknown, opts: RefundSummaryMapOptions
       status: String(p.status ?? ""),
       amountCents: cents(p.amount_cents) ?? 0,
       paidAt: str(p.paid_at),
-      paymentIntentId: eligible ? str(p.payment_intent) : null,
+      paymentIntentId: eligible ? forReleaser(str(p.payment_intent)) : null,
       eligible,
       state,
       known,
@@ -647,9 +682,9 @@ export function refundSummaryFromRpc(raw: unknown, opts: RefundSummaryMapOptions
       blocked: bool(p.blocked),
       stripeWhole: known ? boolOrNull(p.stripe_whole) : null,
       disagrees: bool(p.disagrees),
-      accountSlot: oneOf(REFUND_ACCOUNT_SLOTS, p.account_slot),
-      livemode: boolOrNull(p.livemode),
-      credentialFp: str(p.credential_fp),
+      accountSlot: forReleaser(readSlot),
+      livemode: forReleaser(readLivemode),
+      credentialFp: forReleaser(readFp),
       lastAttemptAt: str(p.last_attempt_at),
       lastAttemptResult: str(p.last_attempt_result),
       refunds,

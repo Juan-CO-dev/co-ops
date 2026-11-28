@@ -1879,7 +1879,9 @@ begin
    where x.id;
   get diagnostics v_n = row_count;
   if v_n <> 1 then raise exception 'observation_row_missing' using errcode = 'P0001'; end if;
-  v_due := public.catering_refund_sweep_due(p_limit);
+  -- The work list WITHOUT its per-payment `states` map (that map is the harness's twin check of F14 against F3; the
+  -- worker needs the two id lists and the counts only, so the answer's size does not grow with the payment count).
+  v_due := public.catering_refund_sweep_due(p_limit) - 'states';
   return jsonb_build_object('claimed', true, 'claim_id', v_claim, 'claimed_at', v_now, 'resumed', v_resumed,
                             'resumed_rows', v_rows, 'transitions', o.transitions, 'due', v_due);
 end $$;

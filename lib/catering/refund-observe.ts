@@ -259,6 +259,10 @@ export interface RecordReadAnswer {
   started_at?: string;
   mirrored?: number;
   bound?: Array<{ request_id: string; refund_id: string }>;
+  /** `complete` only: candidates NOT bound because this read's credential is not the one the arm recorded [T5]. */
+  held?: Array<{ request_id: string; refund_id: string; reason: string }>;
+  /** `read_replaced` only: whether the dirty mark was written (its row count). Never taken on trust: absent = false. */
+  stamped?: boolean;
   linked?: number;
   conflict_with?: string | null;
 }
@@ -267,7 +271,9 @@ export interface RecordReadAnswer {
  * What one read came to.
  *   complete       F6 stamped it complete: `readToken` is the one-time token F8 / F9 / F12 / F16 accept.
  *   not_complete   F6 recorded it with `reason` (the app's, or 0359's own) and marked the payment dirty.
- *   read_replaced  a later read was begun on this payment; this one handed over nothing (and F6 marked it dirty).
+ *   read_replaced  a later read was begun on this payment; this one handed over nothing, and F6 marked it dirty
+ *                  (`stamped: true`). A `read_replaced` whose dirty mark was NOT written (`stamped` not true) is
+ *                  `record_failed` (reason `replaced_unstamped`): never treated as recorded.
  *   ineligible     F5 answered `eligible: false` (not a Stripe-paid payment with a PaymentIntent): nothing was read.
  *   record_failed  F6 could not be called or answered something unknown: the read stays OPEN in the database and 0359
  *                  F2 counts it dirty after 15 minutes. No token.
@@ -291,6 +297,12 @@ export interface RefundReadOutcome {
   recorded: RecordReadAnswer | null;
   /** Requests this read bound by itself (F6 [Q2]). */
   bound: Array<{ requestId: string; refundId: string }>;
+  /**
+   * Requests this read found a matching refund for but did NOT bind, because the read was made through another
+   * credential than the arm recorded (F6 `held`, reason `credential_changed`): the panel says "found a matching refund
+   * but the Stripe key changed: tell CC".
+   */
+  held: Array<{ requestId: string; refundId: string; reason: string }>;
   /** GETs made by this read (owner + list pages + retrieves). */
   gets: number;
 }
@@ -362,7 +374,7 @@ export async function runRefundRead(sb: ServiceClient, paymentId: string, opts: 
   const b = begun.data;
   const base = (over: Partial<RefundReadOutcome>): RefundReadOutcome => ({
     paymentId, result: "record_failed", reason: null, readToken: null, readId: b?.read_id ?? null, startedAt: b?.started_at ?? null,
-    paymentIntentId: b?.payment_intent ?? null, locationId: b?.location_id ?? null, owner: null, recorded: null, bound: [], gets: 0, ...over,
+    paymentIntentId: b?.payment_intent ?? null, locationId: b?.location_id ?? null, owner: null, recorded: null, bound: [], held: [], gets: 0, ...over,
   });
   if (!b || b.eligible !== true) return base({ result: "ineligible", readId: null, startedAt: null, paymentIntentId: null, locationId: null });
   if (typeof b.read_id !== "string" || typeof b.payment_intent !== "string" || !PI_ID.test(b.payment_intent)) {
@@ -464,13 +476,16 @@ export async function runRefundRead(sb: ServiceClient, paymentId: string, opts: 
   if (rec.error || !rec.data) return base({ result: "record_failed", reason: reason ?? "record_unanswered", readId, owner, gets });
   const r = rec.data;
   const bound = Array.isArray(r.bound) ? r.bound.map((x) => ({ requestId: String(x.request_id), refundId: String(x.refund_id) })) : [];
+  const held = Array.isArray(r.held) ? r.held.map((x) => ({ requestId: String(x.request_id), refundId: String(x.refund_id), reason: String(x.reason) })) : [];
   switch (r.result) {
     case "complete":
       if (typeof r.read_token !== "string") return base({ result: "record_failed", reason: "record_unanswered", readId, owner, recorded: r, gets });
-      return base({ result: "complete", reason: null, readToken: r.read_token, readId, owner, recorded: r, bound, gets, startedAt: r.started_at ?? b.started_at ?? null });
+      return base({ result: "complete", reason: null, readToken: r.read_token, readId, owner, recorded: r, bound, held, gets, startedAt: r.started_at ?? b.started_at ?? null });
     case "not_complete":
       return base({ result: "not_complete", reason: r.reason ?? reason ?? "not_complete", readId, owner, recorded: r, gets });
     case "read_replaced":
+      // The dirty mark's row count is in the answer: unless it was written, nothing was recorded.
+      if (r.stamped !== true) return base({ result: "record_failed", reason: "replaced_unstamped", readId, owner, recorded: r, gets });
       return base({ result: "read_replaced", reason: "read_replaced", readId, owner, recorded: r, gets });
     default:
       // No default branch may read as success.
