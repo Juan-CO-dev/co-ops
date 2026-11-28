@@ -252,6 +252,16 @@ describe("the fix round's static pins", () => {
     }
   });
 
+  it("every re-read of the request row under the locks is followed by a FOUND test (GLM part 4 P3-2)", () => {
+    // A row that went away while the call waited is a null record: every comparison on it is NULL and reads as "no refusal".
+    for (const name of ["catering_refund_arm", "catering_refund_finish", "catering_refund_release", "catering_refund_attach"]) {
+      const st = statements(fn(name));
+      const i = st.findIndex((x) => /^select \* into r from public\.catering_refund_requests q where q\.id = p_request_id$/.test(x));
+      expect(i, name).toBeGreaterThanOrEqual(0);
+      expect(st[i + 1], name).toMatch(/^if not found then (return jsonb_build_object\(''|raise exception '')/);
+    }
+  });
+
   it("a read binds by itself only through the credential the arm recorded (Astra P2-3)", () => {
     const body = unquote(fn("catering_refund_record_read")).replace(/\s+/g, " ");
     expect(body).toContain("r.arm_credential_fp is distinct from (p_owner ->> '')");

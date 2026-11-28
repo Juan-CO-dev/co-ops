@@ -1486,6 +1486,7 @@ begin
   select * into s from public.catering_refund_payment_state x where x.payment_id = v_pid for update;
   v_now := clock_timestamp();
   select * into r from public.catering_refund_requests q where q.id = p_request_id;
+  if not found then return jsonb_build_object('result', 'not_found'); end if; -- the row went away while this call waited
   if r.status <> 'pending' or r.create_armed_at is not null then
     return jsonb_build_object('result', 'not_armable', 'status', r.status, 'armed', r.create_armed_at is not null,
                               'stripe_refund_id', r.stripe_refund_id);
@@ -1564,6 +1565,7 @@ begin
   insert into public.catering_refund_payment_state as x (payment_id, dirty_since) values (v_pid, v_now)
   on conflict (payment_id) do update set dirty_since = greatest(x.dirty_since, excluded.dirty_since);
   select * into r from public.catering_refund_requests q where q.id = p_request_id;
+  if not found then return jsonb_build_object('result', 'not_found'); end if;
   v_id := case when p_outcome = 'created' and p_refund is not null and jsonb_typeof(p_refund) = 'object' then p_refund ->> 'id' end;
 
   if r.status = 'pending' and r.create_armed_at is null then
@@ -1692,6 +1694,7 @@ begin
   select * into s from public.catering_refund_payment_state x where x.payment_id = v_pid for update;
   v_now := clock_timestamp();
   select * into r from public.catering_refund_requests q where q.id = p_request_id;
+  if not found then raise exception 'request_not_found' using errcode = 'P0001'; end if;
   if r.status <> 'pending' or r.create_armed_at is null or r.stripe_refund_id is not null then
     raise exception 'not_releasable' using errcode = 'P0001', detail = r.status;
   end if;
@@ -1786,6 +1789,7 @@ begin
   select * into s from public.catering_refund_payment_state x where x.payment_id = v_pid for update;
   v_now := clock_timestamp();
   select * into r from public.catering_refund_requests q where q.id = p_request_id;
+  if not found then raise exception 'request_not_found' using errcode = 'P0001'; end if;
   if r.status <> 'pending' or r.create_armed_at is null or r.stripe_refund_id is not null then
     raise exception 'not_attachable' using errcode = 'P0001', detail = r.status;
   end if;
