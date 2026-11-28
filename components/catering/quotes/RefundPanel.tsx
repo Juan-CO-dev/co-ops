@@ -347,6 +347,13 @@ export function RefundPanel({
   const summary = loaded.summary;
   /** Loaded after the last answered action [Astra P2-4]. Not current = no figure, no form, no resolve step. */
   const current = loaded.seq === seq;
+  /** [X1] A check's payment by name: its kind, plus its id when the kind is not unique here or the payment is unknown. */
+  const checkPaymentName = (paymentId: string): string => {
+    const p = summary.payments.find((x) => x.id === paymentId);
+    if (!p) return paymentId;
+    const label = t(`catering.refunds.payment.kind.${p.kind}` as TranslationKey);
+    return summary.payments.filter((x) => x.kind === p.kind).length === 1 ? label : `${label} ${paymentId}`;
+  };
   const { totals } = summary;
   // Nothing taken through Stripe, nothing by hand, no request: there is no refund story to tell.
   if (current && summary.eligiblePayments === 0 && totals.outsideAppCents === 0 && summary.requests.length === 0) return null;
@@ -854,6 +861,18 @@ export function RefundPanel({
             })
             : t("catering.refunds.payment.check_none")}
         </p>
+      )}
+      {/* [X1] No current summary (the check answered none and its reload failed or is pending): the payment cards are
+          hidden, so the warning itself names each payment whose read did not finish, with THIS check's own reason. The
+          payment is named by its kind (not a figure), and by its id too when the kind alone does not single it out. */}
+      {!current && checkWarn && checkWarn.reasons.size > 0 && (
+        <ul className="flex flex-col gap-1" role="status" data-testid="refund-check-reasons">
+          {[...checkWarn.reasons].map(([paymentId, code]) => (
+            <li key={paymentId} className="text-xs font-semibold text-co-warning-text" data-testid="refund-check-reason-row" data-payment={paymentId} data-code={code}>
+              {t("catering.refunds.payment.check_reason_for", { payment: checkPaymentName(paymentId), code })}
+            </li>
+          ))}
+        </ul>
       )}
       {checkWarn?.held && (
         <p className="text-sm font-semibold text-co-cta-text" role="status" data-testid="refund-check-held">

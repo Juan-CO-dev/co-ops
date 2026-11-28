@@ -565,7 +565,7 @@ describe("v2 fix round", () => {
     const warn = await screen.findByTestId("refund-check-incomplete");
     expect(warn.textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { done: "0", total: "2", failed: "2", bound: "0" }));
     expect(EN["catering.refunds.payment.check_incomplete"]).toBe(
-      "Check Stripe: {done} of {total} payments read, {failed} not finished, {bound} refunds linked to their requests. Nothing was sent to Stripe. Try again in a few minutes; if it stays, tell CC.");
+      "Check Stripe: {done} of {total} payments read, {failed} not finished. Refunds confirmed linked to their requests: {bound}. A read that did not finish may still have linked one. Nothing was sent to Stripe. Try again in a few minutes; if it stays, tell CC.");
     expect(screen.queryByText(EN["catering.refunds.payment.check_done"]!)).toBeNull();
   });
 
@@ -750,6 +750,110 @@ describe("v2 fix round", () => {
     expect(container.textContent ?? "").not.toMatch(NO_MONEY);
   });
 
+  it("round 3 X1: no summary + a failed reload + a begin_failed check: the warning names that payment and its own reason (en and es)", async () => {
+    for (const lang of ["en", "es"] as const) {
+      const s = twoDirty();
+      let gets = 0;
+      routes((url, method) => {
+        if (url === SUMMARY_URL && method === "GET") return ++gets === 1 ? reply(200, { summary: s }) : reply(503, { code: "refunds_unavailable" });
+        if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+          checks: [
+            { paymentId: P1, result: "complete", reason: null, bound: 0, held: [] },
+            { paymentId: P2, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+          ],
+          summary: null,
+        });
+        return undefined;
+      });
+      const { container } = renderPanel(lang);
+      fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+      await screen.findByTestId("refund-panel-withdrawn");
+      const dict = lang === "en" ? EN : ES;
+      // The cards (the only other place the reason renders) are hidden.
+      expect(screen.queryAllByTestId("refund-payment")).toHaveLength(0);
+      expect(screen.getByTestId("refund-check-incomplete").textContent).toBe(
+        fill(dict["catering.refunds.payment.check_incomplete"]!, { done: "1", total: "2", failed: "1", bound: "0" }));
+      const rows = within(screen.getByTestId("refund-check-reasons")).getAllByTestId("refund-check-reason-row");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.getAttribute("data-payment")).toBe(P2);
+      expect(rows[0]!.getAttribute("data-code")).toBe("begin_failed");
+      expect(rows[0]!.textContent).toBe(fill(dict["catering.refunds.payment.check_reason_for"]!, {
+        payment: dict["catering.refunds.payment.kind.balance"]!, code: "begin_failed",
+      }));
+      expect(container.textContent ?? "").not.toMatch(NO_MONEY);
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round 3 X1: two payments of one kind are told apart by id; a payment the summary does not know is named by its id", async () => {
+    const P3 = "00000000-0000-4000-8000-0000000000c3";
+    const s = summary([
+      pay({ state: "dirty", known: false, last_attempt_result: null }),
+      pay({ payment_id: P2, state: "dirty", known: false, payment_intent: "pi_test_panel_2", last_attempt_result: null }),
+    ], { total: null });
+    let gets = 0;
+    routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") return ++gets === 1 ? reply(200, { summary: s }) : reply(503, { code: "refunds_unavailable" });
+      if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+        checks: [
+          { paymentId: P1, result: "not_complete", reason: "list_failed", bound: 0, held: [] },
+          { paymentId: P3, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+        ],
+        summary: null,
+      });
+      return undefined;
+    });
+    renderPanel();
+    fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+    await screen.findByTestId("refund-panel-withdrawn");
+    const rows = screen.getAllByTestId("refund-check-reason-row");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      fill(EN["catering.refunds.payment.check_reason_for"]!, { payment: `${EN["catering.refunds.payment.kind.deposit"]!} ${P1}`, code: "list_failed" }),
+      fill(EN["catering.refunds.payment.check_reason_for"]!, { payment: P3, code: "begin_failed" }),
+    ]);
+  });
+
+  it("round 3 X1: with a current summary the reasons stay on the cards and the warning adds no list", async () => {
+    await checkAnswered([
+      { paymentId: P1, result: "complete", reason: null, bound: 0, held: [] },
+      { paymentId: P2, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+    ]);
+    await screen.findByTestId("refund-check-reason");
+    expect(screen.queryByTestId("refund-check-reasons")).toBeNull();
+  });
+
+  it("round 3 X2: a lost recording reply (bound may have committed, answered 0) reads as CONFIRMED links, never 'none linked' (en and es)", async () => {
+    for (const lang of ["en", "es"] as const) {
+      const s = twoDirty();
+      routes((url, method) => {
+        if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
+        if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+          // P1: F6 may have committed the link and lost its reply -> record_failed with an empty bound; P2 linked nothing.
+          checks: [
+            { paymentId: P1, result: "record_failed", reason: "record_failed", bound: 0, held: [] },
+            { paymentId: P2, result: "complete", reason: null, bound: 0, held: [] },
+          ],
+          summary: s,
+        });
+        return undefined;
+      });
+      renderPanel(lang);
+      fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+      const text = (await screen.findByTestId("refund-check-incomplete")).textContent ?? "";
+      if (lang === "en") {
+        expect(text).toBe("Check Stripe: 1 of 2 payments read, 1 not finished. Refunds confirmed linked to their requests: 0. A read that did not finish may still have linked one. Nothing was sent to Stripe. Try again in a few minutes; if it stays, tell CC.");
+        expect(text).not.toMatch(/\b0 refunds linked\b/);
+        expect(text).not.toMatch(/no refunds? (were )?linked|none linked/i);
+      } else {
+        expect(text).toBe("Revisar Stripe: 1 de 2 pagos leídos, 1 sin terminar. Reembolsos confirmados como vinculados a sus solicitudes: 0. Una lectura que no terminó pudo haber vinculado alguno. No se envió nada a Stripe. Inténtalo otra vez en unos minutos; si sigue así, avísale a CC.");
+        expect(text).not.toMatch(/\b0 reembolsos vinculados\b/);
+      }
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("Astra P2-3 + Opus P3-7: the resolve steps name the ARM's account, mode and fingerprint, not the payment's latest read", async () => {
     const s = unconfirmedWith(
       { arm_account_slot: "location", arm_livemode: false, arm_credential_fp: "0123456789abcdef" },
@@ -783,7 +887,11 @@ describe("v2 fix round", () => {
     expect(out[0]!.textContent).toBe(`${formatCents(10000, "en")}: this press did not send it, but its state could not be read back. Check the list below before you do anything else.`);
     // Round 2 W4: the real bound. 0359 F14 lists an unarmed reservation once it is 15 minutes old; the sweep runs every
     // 15 minutes (vercel.json `3-59/15`) and cancels after its reads: ~30 minutes, never "within 15".
-    expect(out[1]!.textContent).toBe(`${formatCents(8000, "en")}: not sent. It is reserved but was never armed. The system releases a reservation once it is 15 minutes old and checks every 15 minutes, so it normally clears within 30 minutes.`);
+    // Round 3 X3: the cancel may have committed with its reply lost, so the copy never asserts a current reservation.
+    expect(out[1]!.textContent).toBe(`${formatCents(8000, "en")}: not sent. It was never armed and may still be reserved. The system releases a reservation once it is 15 minutes old and checks every 15 minutes, so it normally clears within 30 minutes.`);
+    expect(EN["catering.refunds.outcome.cancel_failed"]).not.toContain("It is reserved");
+    expect(ES["catering.refunds.outcome.cancel_failed"]).toContain("puede que siga reservado");
+    expect(ES["catering.refunds.outcome.cancel_failed"]).not.toContain("Está reservado");
     expect(ES["catering.refunds.outcome.cancel_failed"]).toContain("30 minutos");
     expect(EN["catering.refunds.outcome.cancel_failed"]).not.toContain("within 15 minutes");
     // The two numbers the copy states, held to their sources.
