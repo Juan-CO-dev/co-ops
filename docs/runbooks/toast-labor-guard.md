@@ -98,18 +98,22 @@ overlap another is evidence about Toast's stamp: tell CC.
    older version is `updated` (Toast's stamp is later than the stored one); everything else is `unchanged`.
    `skipped_same_stamp` or `skipped_older` above 0 on this sequential run are evidence about Toast's stamp, for CC.
    No other historical repair. The residual under "What the guard does NOT do" (an archive older than 48 h) stays.
-6. **Flip gate for `DIGEST_LABOR_MONEY`.** Steps 1 to 5 are done AND **every business date from the first day of the
-   prior pay period through today has a guarded day read that succeeded after the drain of step 4.** The evidence,
-   shown to CC, date by date:
-   - through the backfill's `--through`: its chunk lines, each with `guard` and `failures: []`;
-   - every later date up to yesterday: a `toast-labor-pull` heartbeat written AFTER the drain whose `metadata.dates`
-     names that date, with `guard` present, action `cron.success` and `per_location_failures` 0. In practice that is
-     the first nightly that runs after the drain (it reads yesterday and the two days before it): if the backfill ran
-     on day T through T minus 2, the nightly of day T + 1 reads T, T minus 1 and T minus 2, and closes the gap. A
-     nightly that ran BEFORE the switch, or one that skipped labor, does not count;
-   - today: a 10-minute `toast-labor-pull` heartbeat after the drain with `dates` = today, `guard` present, no failure.
-   A date with no such evidence is not covered: wait for the next nightly (or have the day read again) before the
-   ask. The ask to Juan states the residual in one sentence: an entry archived in Toast more than 48 h ago that our
+6. **Flip gate for `DIGEST_LABOR_MONEY`.** Steps 1 to 5 are done AND **every (shop, business date) PAIR, for every
+   shop the pull is meant to read and every date from the first day of the prior pay period through today, has a
+   guarded day read that succeeded after the drain of step 4.** First write down the shops: the active shops with a
+   Toast restaurant GUID (read-only: `locations` where `active` and `toast_restaurant_guid is not null`; two today).
+   A heartbeat's `dates` and a zero failure count are NOT that evidence: a shop the pull did not enumerate is read on
+   no date and fails nothing. The evidence is the pair itself, shown to CC:
+   - through the backfill's `--through`: each chunk line's `reads` (`"<shop id>:<date>"`, one per day read that
+     succeeded; a read of zero entries counts), beside its `guard` and `failures: []`;
+   - every later date up to yesterday: `metadata.guard_day_reads` (date → shop ids) of a `toast-labor-pull`
+     heartbeat written AFTER the drain. In practice that is the first nightly that runs after the drain (it reads
+     yesterday and the two days before it): if the backfill ran on day T through T minus 2, the nightly of day T + 1
+     reads T, T minus 1 and T minus 2, and closes the gap. A nightly that ran BEFORE the switch, or one that skipped
+     labor, does not count;
+   - today: `guard_day_reads` of a 10-minute `toast-labor-pull` heartbeat after the drain.
+   A pair with no such evidence is not covered: wait for the next nightly (or have that shop's day read again) before
+   the ask. The ask to Juan states the residual in one sentence: an entry archived in Toast more than 48 h ago that our
    copy still shows as live is not corrected by the re-pull.
 
 ## Rollback

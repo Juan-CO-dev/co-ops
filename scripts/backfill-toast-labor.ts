@@ -37,7 +37,9 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       console.log(JSON.stringify({ from: chunk[0], through: chunk.at(-1),
         rows: result.results.reduce((n, r) => n + r.rows, 0), modified: result.modified, failures,
         // TOAST_LABOR_GUARD=1 only: the guarded writer's counts for this chunk (the one-time re-pull's evidence).
-        ...(result.guard ? { guard: result.guard } : {}) }));
+        // `reads` = every (shop:date) day read of the chunk that succeeded: the flip gate wants each PAIR, not a total.
+        ...(result.guard ? { guard: result.guard, reads: result.results.filter((r) => r.ok && /^\d{4}-\d{2}-\d{2}$/.test(r.businessDate))
+          .map((r) => `${r.locationId}:${r.businessDate}`) } : {}) }));
       if (failures.length) throw new Error("toast_labor_backfill_failed");
     }
   } finally {

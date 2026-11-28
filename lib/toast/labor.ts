@@ -131,6 +131,8 @@ export async function runToastLaborPull(
   // Read ONCE per run: a run is guarded for all of its writes or for none.
   const guard = laborGuardEnabled();
   const guardSkips: Record<string, LaborGuardSkips> = {};
+  // Guard ON only: business date -> the shops whose DAY read for it succeeded (a read of zero entries counts).
+  const guardDayReads: Record<string, string[]> = {};
   const signal = AbortSignal.timeout(Math.max(1_000, opts.deadlineMs));
   const now = opts.now ?? new Date();
   const todayEt = etCalendarDate(now.toISOString());
@@ -194,6 +196,7 @@ export async function runToastLaborPull(
         const { rows, skipped } = normalizeTimeEntries(raw, { locationId: loc.id, businessDate: day, ...c });
         await write(rows);
         out.results.push({ locationId: loc.id, businessDate: day, ok: true, rows: rows.length, skipped });
+        if (guard) (guardDayReads[day] ??= []).push(loc.id);
         if (day === reconcileDate) reconcileDaySucceeded = true;
       } catch (e) {
         out.results.push({ locationId: loc.id, businessDate: day, ok: false, rows: 0, skipped: 0, error: code(e) });
@@ -233,7 +236,8 @@ export async function runToastLaborPull(
         rows: out.results.reduce((a, r) => a + r.rows, 0), skipped: out.results.reduce((a, r) => a + r.skipped, 0),
         per_location_failures: failures, errors: out.results.filter((r) => !r.ok).map((r) => `${r.locationId}:${r.businessDate}:${r.error}`),
         // Guard ON only: the eight counts, and the shops where a row was skipped (shop ids and counts; no entry, no person).
-        ...(out.guard ? { guard: out.guard, guard_skips_by_location: guardSkips } : {}),
+        // guard_day_reads is the flip gate's evidence (runbook step 6): WHICH shop's day read succeeded for WHICH date.
+        ...(out.guard ? { guard: out.guard, guard_skips_by_location: guardSkips, guard_day_reads: guardDayReads } : {}),
       },
       ipAddress: null, userAgent: null,
     }), AbortSignal.timeout(HEARTBEAT_MS));

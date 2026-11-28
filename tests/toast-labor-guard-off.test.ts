@@ -48,6 +48,8 @@ type Served = unknown[] | { throws: "toast_api"; code: string } | { throws: "gen
 interface ShopFixture { jobs: unknown[]; employees: unknown[]; days: Record<string, Served>; modified: Served }
 interface World {
   events: unknown[];
+  /** NOT in the transcript: the raw signal objects, for the identity test at the end of the file. */
+  signals: Array<{ target: string; signal: unknown }>;
   locations: { rows: Loc[]; error: boolean };
   toast: Record<string, ShopFixture>;
   failWriteGuids: ReadonlySet<string>;
@@ -82,6 +84,7 @@ function chain(world: World, target: string, settle: (calls: readonly Call[]) =>
       }
       return (...args: unknown[]) => {
         calls.push({ method: prop, args });
+        if (prop === "abortSignal") world.signals.push({ target, signal: args[0] });
         world.events.push({ ev: "call", target, method: prop, args: sanitize(args) });
         return proxy;
       };
@@ -293,6 +296,9 @@ function scenarios(): Scenario[] {
 /** `undefined` = the variable is deleted. */
 const GUARD_VALUES: ReadonlyArray<string | undefined> = [undefined, "", "0", "true", "on", " 1"];
 
+/** The raw signals of the LAST run (see `World.signals`). */
+let lastSignals: Array<{ target: string; signal: unknown }> = [];
+
 async function run(s: Scenario, guard: string | undefined, rows?: Loc[]): Promise<Transcript> {
   vi.unstubAllEnvs();
   vi.stubEnv("TOAST_LABOR_PULL", "1");
@@ -301,6 +307,7 @@ async function run(s: Scenario, guard: string | undefined, rows?: Loc[]): Promis
   vi.stubEnv("TOAST_LABOR_GUARD", guard);
   const world: World = {
     events: [],
+    signals: lastSignals = [],
     locations: { rows: rows ?? s.locations?.rows ?? SHOPS, error: s.locations?.error ?? false },
     toast: s.toast,
     failWriteGuids: new Set(s.failWriteGuids ?? []),
@@ -309,8 +316,9 @@ async function run(s: Scenario, guard: string | undefined, rows?: Loc[]): Promis
     world.events.push({ ev: "getServiceRoleClient" });
     return makeClient(world);
   });
-  vi.mocked(toastGet).mockImplementation((async (path: string, guid: string) => {
+  vi.mocked(toastGet).mockImplementation((async (path: string, guid: string, signal?: unknown) => {
     world.events.push({ ev: "toastGet", path, guid });
+    world.signals.push({ target: "toastGet", signal });
     return toastServe(world, path, guid);
   }) as typeof toastGet);
   vi.mocked(audit).mockImplementation(async (input) => {
@@ -436,6 +444,24 @@ describe.skipIf(WRITE)("U4: the restaurant GUID selects the shop, and the golden
     expect(goldenLocA.every((g) => g.startsWith("a-"))).toBe(true);
   });
 
+});
+
+// ── R5, the one thing a transcript of markers cannot show: WHICH signal reaches the write ──────────────
+
+describe.skipIf(WRITE)("R5: the run's ONE deadline signal reaches every read and the OFF write (identity, not text)", () => {
+  it.each(["two-shops-several-days", "station-lifecycle-reconcile"])("%s: locations, every Toast read, the upsert and the reconcile rpc get the SAME AbortSignal", async (name) => {
+    const s = scenarios().find((x) => x.name === name)!;
+    await run(s, undefined);
+    const targets = new Set(lastSignals.map((x) => x.target));
+    expect(targets.has("from:locations")).toBe(true);
+    expect(targets.has("from:toast_time_entries")).toBe(true);
+    expect(targets.has("toastGet")).toBe(true);
+    if (name === "station-lifecycle-reconcile") expect(targets.has("rpc:reconcile_station_lifecycle")).toBe(true);
+    const first = lastSignals[0]!.signal;
+    expect(first).toBeInstanceOf(AbortSignal);
+    // A write (or any read) handed a fresh, unrelated signal would lose the run's deadline: every one must be the run's own.
+    for (const x of lastSignals) expect(x.signal, x.target).toBe(first);
+  });
 });
 
 // NO SOURCE-TEXT PIN lives in this file (ruling U7; fix round, review seats GLM P2 / Fable P3): the proof that OFF is

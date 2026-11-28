@@ -423,6 +423,8 @@ describe("6. result.guard and the heartbeat hold the run's sums", () => {
       "loc-a": { skipped_same_stamp: 1, skipped_older: 1, skipped_no_stamp: 0 },
       "loc-b": { skipped_same_stamp: 0, skipped_older: 0, skipped_no_stamp: 1 },
     });
+    // The flip gate's evidence: WHICH shop's day read succeeded for WHICH date (the modification window is not a day read).
+    expect(hb.metadata.guard_day_reads).toEqual({ [D6]: ["loc-a", "loc-b"], [D7]: ["loc-a", "loc-b"] });
     expect(result.results.every((r) => r.ok)).toBe(true);
   });
 
@@ -444,6 +446,17 @@ describe("6. result.guard and the heartbeat hold the run's sums", () => {
     expect(hb.metadata.guard).toEqual(SUM);
     expect(hb.metadata.guard_skips_by_location).toEqual({ "loc-a": { skipped_same_stamp: 0, skipped_older: 1, skipped_no_stamp: 0 } });
     expect(hb.metadata.errors).toEqual([`loc-a:${D7}:toast_labor_write_failed`]);
+    // A FAILED day read is in no pair: loc-a has D6 only.
+    expect(hb.metadata.guard_day_reads).toEqual({ [D6]: ["loc-a", "loc-b"], [D7]: ["loc-b"] });
+  });
+
+  it("guard_day_reads names only the shops the run READ: a shop it did not enumerate is in no pair, with cron.success and no failure", async () => {
+    setup();
+    await runToastLaborPull([D7], { deadlineMs: 10_000, context: "cron", now: now(), locationIds: ["loc-a"] });
+    const hb = heartbeat();
+    expect(hb.action).toBe("cron.success");
+    expect(hb.metadata.per_location_failures).toBe(0);
+    expect(hb.metadata.guard_day_reads).toEqual({ [D7]: ["loc-a"] });
   });
 
   it("no skip anywhere: guard_skips_by_location is an empty object", async () => {

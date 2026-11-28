@@ -100,8 +100,9 @@ describe("0361 header and shape", () => {
 
 describe("the link lock the function takes is 0233's own key (fix round, review GLM P3)", () => {
   it("0361 takes it SHARED, 0233's statement trigger takes the same key shared, link / unlink take it exclusive", () => {
-    // Compared with ALL whitespace removed: the key expression, not its spelling on the page.
-    const tight = (s: string) => s.replace(/--[^\n]*/g, "").replace(/\s+/g, "");
+    // Compared with whitespace removed OUTSIDE quoted literals only: the key expression, not its spelling on the page.
+    // A literal's own characters are kept (`'toast- link'` is another key and must not read as `'toast-link'`).
+    const tight = (s: string) => s.replace(/--[^\n]*/g, "").split(/('(?:[^']|'')*')/).map((part, i) => (i % 2 === 1 ? part : part.replace(/\s+/g, ""))).join("");
     const KEY = "(hashtextextended('toast-link',0))";
     const m0233 = tight(readFileSync("supabase/migrations/0233_whos_here.sql", "utf8"));
     const m0361 = tight(sql);
@@ -112,6 +113,9 @@ describe("the link lock the function takes is 0233's own key (fix round, review 
     expect(m0233).toContain(`createfunctionpublic.toast_time_entries_link_lock()`);
     expect(m0233.split(`pg_advisory_xact_lock_shared${KEY}`).length - 1).toBe(1);
     expect(m0233.split(`pg_advisory_xact_lock${KEY}`).length - 1).toBe(2);
+    // The pin can fail: a space INSIDE the literal is another key.
+    expect(tight("perform pg_advisory_xact_lock_shared(hashtextextended('toast- link', 0));")).not.toContain(KEY);
+    expect(tight("perform pg_advisory_xact_lock_shared( hashtextextended( 'toast-link' ,\n 0 ) );")).toContain(KEY);
   });
 });
 
