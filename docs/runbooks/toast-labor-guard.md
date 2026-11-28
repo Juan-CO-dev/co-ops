@@ -54,6 +54,11 @@ overlap another is evidence about Toast's stamp: tell CC.
 - **An entry archived in Toast more than 48 h ago that our copy still shows as live is not corrected by the re-pull.**
   A business-date read never returns an archived entry, and the modification window reaches back 48 h. Prod has never
   stored an archived row, so a past overwritten archive is unproven. A read that recovers old archives is a follow-up.
+- **A stale version of a brand-new entry can fail its read (accepted residual, P3).** A row for a key that is ABSENT
+  when the call looks is chosen for writing. If that row breaks a table constraint, the whole call fails and keeps
+  nothing (`toast_labor_write_failed` for that read), also in the instant when another pull is storing a newer
+  version of the same key. Nothing wrong is stored, and the next pull finds the key stored and classifies it before
+  any constraint, so it heals on its own. (The 0361 header says the same.)
 
 ## Rollout
 
