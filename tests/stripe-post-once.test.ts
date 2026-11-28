@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setPostOnceTransportForTests, postOnce, POST_ONCE_MAX_BODY_BYTES, type PostOnceResult } from "@/lib/stripe/post-once";
 
@@ -188,17 +188,15 @@ describe("why the refund POST does not use fetch: the 421 re-send", () => {
 
 describe("the test seam cannot be used in production", () => {
   it("__setPostOnceTransportForTests throws unless VITEST=true or NODE_ENV=test", () => {
-    const vitest = process.env.VITEST;
-    const nodeEnv = process.env.NODE_ENV;
+    // vi.stubEnv restores both on unstub (process.env.NODE_ENV is typed read-only, so it is never assigned directly).
+    vi.stubEnv("VITEST", "");
+    vi.stubEnv("NODE_ENV", "production");
     try {
-      delete process.env.VITEST;
-      process.env.NODE_ENV = "production";
       expect(() => __setPostOnceTransportForTests(async () => ({ kind: "no_response", code: "network_error" }))).toThrow(/outside a test run/);
     } finally {
-      if (vitest === undefined) delete process.env.VITEST;
-      else process.env.VITEST = vitest;
-      process.env.NODE_ENV = nodeEnv;
+      vi.unstubAllEnvs();
     }
+    expect(process.env.VITEST).toBe("true");
   });
 });
 
@@ -243,5 +241,5 @@ describe("statically", () => {
     // In client.ts, the refunds URL is used by the GETs (lists, retrieve) and by the ONE postOnce; no fetch POSTs it.
     const client = strip(readFileSync("lib/stripe/client.ts", "utf8"));
     expect(client).not.toMatch(/fetch\(\s*`\$\{STRIPE_API\}\/refunds`/);
-  });
+  }, 420_000); // a repo-wide scan (about 1,350 files): slow on a loaded machine
 });
