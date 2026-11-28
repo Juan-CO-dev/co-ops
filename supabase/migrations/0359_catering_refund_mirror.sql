@@ -718,8 +718,9 @@ end $$;
 -- Scope = F3-eligible payments. ONE set-based pass over the ledger (the rows newer than the oldest complete read in
 -- scope, less settle), never one scan per payment [P3-7]; `ledger_rows_read` says how many. It classifies each
 -- payment by F3's own rule (the harness holds the two equal), with observation taken as live: F13 has just claimed.
---   A (needs a read now; a payment with an armed unresolved request FIRST, so the list's limit can never starve it;
---     then least recently attempted first): never read, or not known, and a read begun now could make it known (the
+--   A (needs a read now; payments with an armed unresolved request take AT MOST floor(limit / 2) slots per claim
+--     [W2], so neither kind can starve the other, and unused slots fall through to the other kinds; least recently
+--     attempted first within each kind): never read, or not known, and a read begun now could make it known (the
 --     settle interval after its dirty instant has passed); or an armed unresolved request exists (every run); or
 --     coverage cannot be proven and the last attempt is older than 20 hours.
 --   C (the re-read [T3]; oldest read first): known, last complete read started 45 minutes ago or more, activity
@@ -810,9 +811,17 @@ begin
      where not k.in_flight and k.st = 'known' and k.read_at <= v_now - v_reread
        and k.activity_at > v_now - interval '120 days')
   select jsonb_build_object(
-           'a', coalesce((select jsonb_agg(x.id order by x.unconfirmed desc, x.last_attempt_at asc nulls first, x.id)
-                            from (select a.id, a.last_attempt_at, a.unconfirmed from a
-                                   order by a.unconfirmed desc, a.last_attempt_at asc nulls first, a.id limit v_limit) x), '[]'::jsonb),
+           -- [W2] at most floor(limit / 2) unconfirmed per claim (oldest attempt first among them); every other slot
+           -- goes to the other kinds by the same order; unused unconfirmed slots fall through to them. The list is
+           -- interleaved by rank (unconfirmed first within a rank), so a run the time budget cuts short still reads both.
+           'a', coalesce((select jsonb_agg(x.id order by x.rn, x.unconfirmed desc, x.id)
+                            from (select r.id, r.rn, r.unconfirmed from (
+                                    select a.id, a.unconfirmed,
+                                           row_number() over (partition by a.unconfirmed order by a.last_attempt_at asc nulls first, a.id) as rn
+                                      from a) r
+                                   where (r.unconfirmed and r.rn <= v_limit / 2)
+                                      or (not r.unconfirmed
+                                          and r.rn <= v_limit - least(v_limit / 2, (select count(*) from a where a.unconfirmed)))) x), '[]'::jsonb),
            'c', coalesce((select jsonb_agg(x.id order by x.read_at, x.id)
                             from (select c.id, c.read_at from c order by c.read_at, c.id limit v_limit) x), '[]'::jsonb),
            'counts', jsonb_build_object(

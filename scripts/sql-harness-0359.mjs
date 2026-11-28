@@ -2281,6 +2281,65 @@ await group("fix_an_unconfirmed_payment_is_first_in_list_a", async (db) => {
   eq([due.counts.a_due, due.counts.unconfirmed], [7, 1], "seven due in all, one unconfirmed");
 });
 
+await group("fix2_list_a_shares_its_slots_across_claims", async (db) => {
+  // Round 2, W2 (the fix re-check's starvation P2). Unconfirmed payments take at most floor(limit / 2) of list A per
+  // claim; the rest goes to every other kind; unused unconfirmed slots fall through. A persistent backlog of MORE
+  // unconfirmed payments than the limit: a never-read payment and a dirty payment are each read within 2 claims.
+  const L = 4;
+  const s = await scene(db, { pays: Array.from({ length: 4 }, () => ["full", 10000]) });
+  const [X, Y, Z1, Z2] = s.pays;
+  const byId = new Map(s.pays.map((p) => [p.id, p]));
+  // Y: read complete, then main's ledger shows a change after that read (dirty); past settle, it needs a read now.
+  await read(db, Y);
+  await ledger(db, { pi: Y.pi });
+  const unconfirmed = new Set();
+  const addUnconfirmed = async () => {
+    const o = await another(db, s);
+    const t = await tap(db, { actor: s.owner, quoteId: o.q, payments: [o.p], amount: 100 });
+    const a = await arm(db, t.reserved.requests[0]);
+    if (a.result !== "armed") throw new Error(`fix2: arm answered ${js(a)}`);
+    byId.set(o.p.id, o.p);
+    unconfirmed.add(o.p.id);
+  };
+  await addUnconfirmed();
+  await elapse(db, "6 minutes");
+  eq((await figures(db, Y.id)).state, "dirty", "fixture: Y is dirty");
+  eq((await figures(db, X.id)).state, "never_read", "fixture: X was never read");
+
+  // Fall-through: one unconfirmed payment uses one of its two slots; the unused one goes to the other kinds.
+  const few = await dueNow(db, L);
+  eq([few.a.length, few.a.filter((id) => unconfirmed.has(id)).length], [4, 1], "one unconfirmed: 4 slots = 1 unconfirmed + 3 others (the unused slot fell through)");
+
+  for (let i = 0; i < 5; i++) await addUnconfirmed();
+  await elapse(db, "6 minutes");
+  const readIds = new Set();
+  const claimed = [];
+  for (let n = 1; n <= 2; n++) {
+    await keepAlive(db);
+    const c = await rpc(db, "catering_refund_sweep_begin", [L]);
+    eq(c.claimed, true, `claim ${n}: claimed`);
+    const a = c.due.a;
+    claimed.push(a);
+    eq(c.due.counts.unconfirmed, 6, `claim ${n}: the backlog is 6 unconfirmed payments, more than the limit ${L}`);
+    eq(a.length, L, `claim ${n}: the list is cut at its limit`);
+    eq(a.map((id) => unconfirmed.has(id)), [true, false, true, false], `claim ${n}: floor(${L} / 2) = 2 unconfirmed, interleaved with 2 of the other kinds (a run cut short by time still reads both)`);
+    // The worker reads every id: an unconfirmed payment's read completes (it stays unconfirmed, so it qualifies again);
+    // another kind's read does not complete (it stays due: the backlog persists).
+    for (const id of a) {
+      readIds.add(id);
+      if (unconfirmed.has(id)) await read(db, byId.get(id));
+      else { const b = await begin(db, id); await record(db, id, b.read_id, { result: "list_failed" }); }
+    }
+    await elapse(db, "15 minutes");
+  }
+  check(readIds.has(X.id), "the never-read payment X was read within 2 claims");
+  check(readIds.has(Y.id), "the dirty payment Y was read within 2 claims");
+  check([Z1, Z2].every((p) => readIds.has(p.id)), "every other-kind payment of the backlog (4 of them) was read within 2 claims");
+  const u1 = claimed[0].filter((id) => unconfirmed.has(id));
+  const u2 = claimed[1].filter((id) => unconfirmed.has(id));
+  check(u1.every((id) => !u2.includes(id)), "unconfirmed payments rotate: claim 2 takes the 2 attempted longest ago, none of claim 1's");
+});
+
 await group("fix_the_claim_answer_carries_no_per_payment_map", async (db) => {
   // GLM part 1 P3. F14's `states` map (one entry per payment) is the twin check's; the worker's claim answer leaves it out.
   const s = await scene(db, { parts: false, pays: [["full", 10000], ["full", 10000]] });
