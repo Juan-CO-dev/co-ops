@@ -153,8 +153,15 @@ export function RefundPanel({
   const heldRef = useRef<TierB | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<TranslationKey | null>(null);
-  /** What the last "Check Stripe now" came to when it was not a full success [Fable P2-2 / Astra P2-5]. */
-  const [checkWarn, setCheckWarn] = useState<{ incomplete: { n: number; total: number } | null; held: boolean } | null>(null);
+  /**
+   * What the last "Check Stripe now" came to when it was not a full success [Fable P2-2 / Astra P2-5]: the counts
+   * (read, not finished, linked) [W3] and, per payment whose read did not finish, THIS check's own reason [W1].
+   */
+  const [checkWarn, setCheckWarn] = useState<{
+    incomplete: { done: number; failed: number; bound: number; total: number } | null;
+    held: boolean;
+    reasons: ReadonlyMap<string, string>;
+  } | null>(null);
   const [press, setPress] = useState<RefundPressResult | null>(null);
   const [resolve, setResolve] = useState<Record<string, ResolveState>>({});
   /** Requests the server answered `credential_changed` for [T5]: no form any more, the CC line. */
@@ -240,11 +247,26 @@ export function RefundPanel({
     }
     // A 200 says the route ran, not that Stripe was read: only a check whose every read is `complete` is "checked".
     const checks = Array.isArray(res.data.checks) ? (res.data.checks as unknown[]).map((c) => (c && typeof c === "object" ? (c as Record<string, unknown>) : {})) : [];
-    const notDone = checks.filter((c) => c.result !== "complete").length;
+    const notDone = checks.filter((c) => c.result !== "complete");
     const heldCandidate = checks.some((c) => Array.isArray(c.held) && c.held.length > 0);
-    const allDone = checks.length > 0 && notDone === 0;
+    const allDone = checks.length > 0 && notDone.length === 0;
+    // [W3] a read can link a refund to its request even when another payment's read fails: say how many.
+    const bound = checks.reduce((n, c) => n + (typeof c.bound === "number" && Number.isFinite(c.bound) && c.bound > 0 ? c.bound : 0), 0);
+    // [W1] each payment's OWN reason from this check (a system key, shown verbatim), e.g. `begin_failed` before any stamp.
+    const reasons = new Map<string, string>();
+    for (const c of notDone) {
+      if (typeof c.paymentId !== "string") continue;
+      const code = typeof c.reason === "string" && c.reason ? c.reason : typeof c.result === "string" && c.result ? c.result : "unknown";
+      reasons.set(c.paymentId, code);
+    }
     if (allDone) setNotice("catering.refunds.payment.check_done");
-    if (!allDone || heldCandidate) setCheckWarn({ incomplete: allDone ? null : { n: notDone, total: checks.length }, held: heldCandidate });
+    if (!allDone || heldCandidate) {
+      setCheckWarn({
+        incomplete: allDone ? null : { done: checks.length - notDone.length, failed: notDone.length, bound, total: checks.length },
+        held: heldCandidate,
+        reasons,
+      });
+    }
   };
 
   const closeForm = () => {
@@ -635,6 +657,14 @@ export function RefundPanel({
             )}
           </div>
         )}
+        {/* [W1] THIS check's own reason, beside its payment, whatever the payment's state (a `begin_failed` read writes
+            nothing, so a known payment keeps its figures and still gets the line). The persisted last attempt above is
+            secondary. */}
+        {checkWarn?.reasons.has(p.id) && (
+          <p className="text-xs font-semibold text-co-warning-text" role="status" data-testid="refund-check-reason" data-code={checkWarn.reasons.get(p.id)}>
+            {t("catering.refunds.payment.check_reason", { code: checkWarn.reasons.get(p.id) ?? "" })}
+          </p>
+        )}
         {p.blocked && <p className="text-xs font-semibold text-co-warning-text">{t("catering.refunds.payment.blocked")}</p>}
         {p.disagrees && <p className="text-xs font-semibold text-co-cta-text">{t("catering.refunds.payment.disagrees")}</p>}
         {others.length > 0 && (
@@ -819,7 +849,9 @@ export function RefundPanel({
       {checkWarn?.incomplete && (
         <p className="text-sm font-semibold text-co-warning-text" role="status" data-testid="refund-check-incomplete">
           {checkWarn.incomplete.total > 0
-            ? t("catering.refunds.payment.check_incomplete", { n: checkWarn.incomplete.n, total: checkWarn.incomplete.total })
+            ? t("catering.refunds.payment.check_incomplete", {
+              done: checkWarn.incomplete.done, failed: checkWarn.incomplete.failed, bound: checkWarn.incomplete.bound, total: checkWarn.incomplete.total,
+            })
             : t("catering.refunds.payment.check_none")}
         </p>
       )}

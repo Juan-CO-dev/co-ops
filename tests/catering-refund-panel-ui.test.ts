@@ -563,8 +563,9 @@ describe("v2 fix round", () => {
       { paymentId: P2, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
     ]);
     const warn = await screen.findByTestId("refund-check-incomplete");
-    expect(warn.textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { n: "2", total: "2" }));
-    expect(EN["catering.refunds.payment.check_incomplete"]).toBe("The check did not finish for {n} of {total} payments. Nothing was changed. Try again in a few minutes; if it stays, tell CC.");
+    expect(warn.textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { done: "0", total: "2", failed: "2", bound: "0" }));
+    expect(EN["catering.refunds.payment.check_incomplete"]).toBe(
+      "Check Stripe: {done} of {total} payments read, {failed} not finished, {bound} refunds linked to their requests. Nothing was sent to Stripe. Try again in a few minutes; if it stays, tell CC.");
     expect(screen.queryByText(EN["catering.refunds.payment.check_done"]!)).toBeNull();
   });
 
@@ -573,8 +574,103 @@ describe("v2 fix round", () => {
       { paymentId: P1, result: "complete", reason: null, bound: 0, held: [] },
       { paymentId: P2, result: "not_complete", reason: "owner_conflict", bound: 0, held: [] },
     ]);
-    expect((await screen.findByTestId("refund-check-incomplete")).textContent).toBe(fill(EN["catering.refunds.payment.check_incomplete"]!, { n: "1", total: "2" }));
+    expect((await screen.findByTestId("refund-check-incomplete")).textContent).toBe(
+      fill(EN["catering.refunds.payment.check_incomplete"]!, { done: "1", total: "2", failed: "1", bound: "0" }));
     expect(screen.queryByText(EN["catering.refunds.payment.check_done"]!)).toBeNull();
+  });
+
+  it("round 2 W1: a begin_failed check BEFORE any stamp shows its own reason beside its payment, not only a count (en and es)", async () => {
+    for (const lang of ["en", "es"] as const) {
+      // twoDirty(): last_attempt_result null on both = nothing persisted yet; P2's read could not even begin.
+      const s = twoDirty();
+      routes((url, method) => {
+        if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
+        if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+          checks: [
+            { paymentId: P1, result: "complete", reason: null, bound: 0, held: [] },
+            { paymentId: P2, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+          ],
+          summary: s,
+        });
+        return undefined;
+      });
+      renderPanel(lang);
+      fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+      const dict = lang === "en" ? EN : ES;
+      const lines = await screen.findAllByTestId("refund-check-reason");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.getAttribute("data-code")).toBe("begin_failed");
+      expect(lines[0]!.textContent).toBe(fill(dict["catering.refunds.payment.check_reason"]!, { code: "begin_failed" }));
+      // Beside ITS payment (the second card), not the first.
+      const cards = screen.getAllByTestId("refund-payment");
+      expect(cards[1]!.contains(lines[0]!)).toBe(true);
+      expect(cards[0]!.querySelector('[data-testid="refund-check-reason"]')).toBeNull();
+      // Nothing persisted: the secondary last-attempt line is absent, so the reason above is the only one.
+      expect(screen.queryByTestId("refund-last-check")).toBeNull();
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round 2 W1: a KNOWN payment whose read could not begin (it writes nothing) keeps its figures AND gets this check's reason", async () => {
+    // One press reads every payment of the order: P2 (dirty) offers the button; P1 is known and its read fails to begin.
+    const s = summary([
+      pay(),
+      pay({ payment_id: P2, kind: "balance", state: "dirty", known: false, payment_intent: "pi_test_panel_2", last_attempt_result: null }),
+    ], { total: null });
+    routes((url, method) => {
+      if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
+      if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+        checks: [
+          { paymentId: P1, result: "record_failed", reason: "begin_failed", bound: 0, held: [] },
+          { paymentId: P2, result: "complete", reason: null, bound: 0, held: [] },
+        ],
+        summary: s,
+      });
+      return undefined;
+    });
+    renderPanel();
+    fireEvent.click(await screen.findByTestId("refund-check-now"));
+    const line = await screen.findByTestId("refund-check-reason");
+    expect(line.getAttribute("data-code")).toBe("begin_failed");
+    const cards = screen.getAllByTestId("refund-payment");
+    expect(cards[0]!.getAttribute("data-state")).toBe("known");
+    expect(cards[0]!.contains(line)).toBe(true);
+    expect(cards[0]!.textContent).toContain(EN["catering.refunds.figure.refundable"]!);
+  });
+
+  it("round 2 W3: a mixed check that LINKED a refund reports read / not finished / linked, and never says 'Nothing was changed' (en and es)", async () => {
+    for (const lang of ["en", "es"] as const) {
+      const s = twoDirty();
+      routes((url, method) => {
+        if (url === SUMMARY_URL && method === "GET") return reply(200, { summary: s });
+        if (url === `${SUMMARY_URL}/check` && method === "POST") return reply(200, {
+          checks: [
+            { paymentId: P1, result: "complete", reason: null, bound: 1, held: [] },
+            { paymentId: P2, result: "not_complete", reason: "list_failed", bound: 0, held: [] },
+          ],
+          summary: s,
+        });
+        return undefined;
+      });
+      renderPanel(lang);
+      fireEvent.click((await screen.findAllByTestId("refund-check-now"))[0]!);
+      const dict = lang === "en" ? EN : ES;
+      const warn = await screen.findByTestId("refund-check-incomplete");
+      expect(warn.textContent).toBe(fill(dict["catering.refunds.payment.check_incomplete"]!, { done: "1", total: "2", failed: "1", bound: "1" }));
+      expect(warn.textContent).not.toContain(lang === "en" ? "Nothing was changed" : "No se cambió nada");
+      expect(warn.textContent).toContain(lang === "en" ? "Nothing was sent to Stripe." : "No se envió nada a Stripe.");
+      expect((await screen.findByTestId("refund-check-reason")).getAttribute("data-code")).toBe("list_failed");
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round 2 W3: no refund ACTION message claims 'Nothing was changed' (a read can run before any refusal); the GET-load message may", () => {
+    for (const [dict, phrase] of [[EN, "Nothing was changed"], [ES, "No se cambió nada"]] as const) {
+      const claimers = Object.keys(dict).filter((k) => k.startsWith("catering.refunds.") && dict[k]!.includes(phrase));
+      expect(claimers).toEqual(["catering.refunds.unavailable"]);
+    }
   });
 
   it("Fable P2-2 / Astra P2-5: a check that held a candidate (the key changed) says so and tells CC", async () => {
@@ -685,7 +781,16 @@ describe("v2 fix round", () => {
       pressRow({ requestId: R2, amountCents: 8000, outcome: "cancel_failed", posted: false, cause: "deadline", stripeRefundId: null, httpStatus: null, refundStatus: null }),
     ]);
     expect(out[0]!.textContent).toBe(`${formatCents(10000, "en")}: this press did not send it, but its state could not be read back. Check the list below before you do anything else.`);
-    expect(out[1]!.textContent).toBe(`${formatCents(8000, "en")}: not sent. It is reserved but was never armed; the reservation clears by itself within 15 minutes.`);
+    // Round 2 W4: the real bound. 0359 F14 lists an unarmed reservation once it is 15 minutes old; the sweep runs every
+    // 15 minutes (vercel.json `3-59/15`) and cancels after its reads: ~30 minutes, never "within 15".
+    expect(out[1]!.textContent).toBe(`${formatCents(8000, "en")}: not sent. It is reserved but was never armed. The system releases a reservation once it is 15 minutes old and checks every 15 minutes, so it normally clears within 30 minutes.`);
+    expect(ES["catering.refunds.outcome.cancel_failed"]).toContain("30 minutos");
+    expect(EN["catering.refunds.outcome.cancel_failed"]).not.toContain("within 15 minutes");
+    // The two numbers the copy states, held to their sources.
+    const sql = readFileSync("supabase/migrations/0359_catering_refund_mirror.sql", "utf8");
+    expect(sql).toMatch(/r\.status = 'pending' and r\.create_armed_at is null and r\.requested_at <= v_now - interval '15 minutes'/);
+    const crons = (JSON.parse(readFileSync("vercel.json", "utf8")) as { crons: Array<{ path: string; schedule: string }> }).crons;
+    expect(crons.find((c) => c.path === "/api/cron/catering-refund-sweep")?.schedule).toBe("3-59/15 * * * *");
     for (const k of ["catering.refunds.outcome.state_unknown", "catering.refunds.outcome.cancel_failed"]) expect(ES[k], k).toBeTruthy();
     expect(out.filter((x) => x.className.includes("text-co-confirm-text"))).toHaveLength(0);
   });
