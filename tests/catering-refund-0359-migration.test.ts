@@ -91,13 +91,11 @@ describe("0359 header and shape", () => {
 const UNCHECKED_ALLOWED: { fn: string; starts: RegExp; why: string }[] = [
   { fn: "catering_refund_read_begin", starts: /^insert into public\.catering_refund_payment_state as x .* on conflict \(payment_id\) do update/,
     why: "F5's unconditional upsert under the payment lock (plan F5: census allowlist): it inserts or updates the one row, or raises" },
-  { fn: "catering_refund_record_read", starts: /^if s\.payment_id is null or s\.open_read_id is distinct from p_read_id then if s\.payment_id is not null then update public\.catering_refund_payment_state y set dirty_since = v_now/,
-    why: "F6 step 2's dirty stamp [T2]: unconditional, under the payment lock and the state row's FOR UPDATE; the answer is read_replaced whatever it touched" },
   { fn: "catering_refund_reserve_fresh", starts: /^insert into public\.catering_refund_requests \(/,
     why: "F8's request insert under the payment locks: a plain INSERT ... RETURNING writes exactly one row or raises (the unique index included)" },
   { fn: "catering_refund_reserve_fresh", starts: /^insert into public\.audit_log/,
     why: "F8's destructive catering.refund.request audit row (0357's): a plain INSERT, one row or a raise" },
-  { fn: "catering_refund_finish", starts: /^insert into public\.catering_refund_payment_state as x \(payment_id, dirty_since\) .* on conflict \(payment_id\) do update set dirty_since = excluded\.dirty_since/,
+  { fn: "catering_refund_finish", starts: /^insert into public\.catering_refund_payment_state as x \(payment_id, dirty_since\) .* on conflict \(payment_id\) do update set dirty_since = greatest\(x\.dirty_since, excluded\.dirty_since\)/,
     why: "F10's unconditional dirty-stamp upsert under the payment lock (inserts or updates the one row, or raises)" },
   { fn: "catering_refund_release", starts: /^insert into public\.audit_log/,
     why: "F12's destructive catering.refund.release audit row, written only after the request UPDATE read row count 1" },
@@ -137,8 +135,9 @@ describe("the row-count census (plan 2.3)", () => {
       const st = statements(fn(name));
       return st.filter((s, i) => WRITE.test(s) && /^get diagnostics \w+ = row_count$/i.test(st[i + 1] ?? "")).length;
     };
-    // F6: insert-or-nothing, the guarded update, the not-complete stamp, the complete stamp, the bind's two, the link.
-    expect(counted("catering_refund_record_read")).toBe(7);
+    // F6: the replaced-read stamp (fix round), insert-or-nothing, the guarded update, the not-complete stamp, the
+    // complete stamp, the bind's two, the link.
+    expect(counted("catering_refund_record_read")).toBe(8);
     expect(counted("catering_refund_arm")).toBe(2);
     expect(counted("catering_refund_finish")).toBe(4);
     expect(counted("catering_refund_cancel_unarmed")).toBe(1);
@@ -195,6 +194,69 @@ describe("F6 never raises for evidence ([R3], [S12])", () => {
   it("F4 catering_refund_parts_ready is the ONE function with a `when others`", () => {
     expect(functions.filter((f) => /\bwhen\s+others\b/i.test(f.body)).map((f) => f.name)).toEqual(["catering_refund_parts_ready"]);
     expect(code.match(/\bwhen\s+others\b/gi)).toHaveLength(1);
+  });
+});
+
+describe("the fix round's static pins", () => {
+  it("the 60:00 boundary is ONE comparison: <= in F3 and F13 (paused / resumed AT 60:00), > in F15 (live) [S12] (Astra P2-7)", () => {
+    // A moving clock cannot sample the exact instant, so the equality is pinned on the text; the harness samples each side.
+    const f3 = unquote(fn("catering_refund_payment_figures")).replace(/\s+/g, " ");
+    const f13 = unquote(fn("catering_refund_sweep_begin")).replace(/\s+/g, " ");
+    const f15 = unquote(fn("catering_refund_inventory")).replace(/\s+/g, " ");
+    expect(f3).toContain("o.last_claim_at <= v_now - public.catering_refund_liveness_interval()");
+    expect(f13).toContain("o.last_claim_at <= v_now - public.catering_refund_liveness_interval()");
+    expect(f15).toContain("o.last_claim_at > v_now - public.catering_refund_liveness_interval()");
+    for (const body of [f3, f13]) expect(body).not.toMatch(/last_claim_at < v_now - public\.catering_refund_liveness_interval/);
+    expect(f15).not.toMatch(/last_claim_at >= v_now - public\.catering_refund_liveness_interval/);
+  });
+
+  it("F6 step 2 reads its row count and reports `stamped` (Opus P3-5, Astra P3-8)", () => {
+    const st = statements(fn("catering_refund_record_read"));
+    const i = st.findIndex((x) => /last_attempt_result = ''/.test(x) && /set dirty_since = greatest\(y\.dirty_since, v_now\)/.test(x) && !/open_read_id = null/.test(x));
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(st[i + 1]).toBe("get diagnostics v_n = row_count");
+    expect(unquote(fn("catering_refund_record_read")).replace(/\s+/g, " ")).toContain("coalesce(v_n, 0) = 1");
+  });
+
+  it("no dirty stamp can move an earlier-or-later stamp BACK: every write of dirty_since keeps the greater (Fable P3-1)", () => {
+    const writes = functions.flatMap((f) => statements(f.body).filter((x) => /\bdirty_since\s*=/.test(x) && /^(update|insert)\b/i.test(x.replace(/^(?:if .*? then |elsif .*? then |else )+/i, ""))).map((x) => ({ fn: f.name, x })));
+    expect(writes.length).toBeGreaterThanOrEqual(7);
+    for (const w of writes) {
+      // F5 writes it inside a CASE (only when it replaces an open read), still through greatest().
+      expect(w.x, `${w.fn}: ${w.x.slice(0, 120)}`).toMatch(/dirty_since = (case when x\.open_read_id is not null then )?greatest\(\w+\.dirty_since, /);
+    }
+  });
+
+  it("F16 locks the mirror row BEFORE it writes the request row (state -> mirror -> request) (Astra P3-9)", () => {
+    const st = statements(fn("catering_refund_attach"));
+    const mirrorLock = st.findIndex((x) => /from public\.catering_refund_observed x where x\.refund_id = p_refund_id and x\.payment_id = v_pid for update$/.test(x));
+    const requestWrite = st.findIndex((x) => /^update public\.catering_refund_requests q set status = ''/.test(x));
+    const mirrorWrite = st.findIndex((x) => /^update public\.catering_refund_observed x set request_id = p_request_id/.test(x));
+    expect(mirrorLock).toBeGreaterThanOrEqual(0);
+    expect(mirrorLock).toBeLessThan(requestWrite);
+    expect(requestWrite).toBeLessThan(mirrorWrite);
+  });
+
+  it("the guard is withdrawn from service_role too, by name (Fable P2-1)", () => {
+    expect(code).toMatch(/revoke all on function public\.catering_refund_requests_guard\(\) from public, anon, authenticated, service_role;/);
+    expect(readFileSync("scripts/sql-harness-0359-lib.mjs", "utf8")).toMatch(/alter default privileges in schema public grant all on functions to anon, authenticated, service_role;/);
+  });
+
+  it("release and attach refuse an ineligible payment by name, before the freshness check (Astra P2-2)", () => {
+    for (const name of ["catering_refund_release", "catering_refund_attach"]) {
+      const body = fn(name);
+      const elig = body.indexOf("raise exception 'payment_not_eligible'");
+      expect(elig, name).toBeGreaterThan(0);
+      expect(elig, name).toBeLessThan(body.indexOf("raise exception 'figures_stale'"));
+      expect(body.slice(0, elig), name).toMatch(/if not coalesce\(f\.o_eligible, false\) then\s*$/);
+    }
+  });
+
+  it("a read binds by itself only through the credential the arm recorded (Astra P2-3)", () => {
+    const body = unquote(fn("catering_refund_record_read")).replace(/\s+/g, " ");
+    expect(body).toContain("r.arm_credential_fp is distinct from (p_owner ->> '')");
+    expect(body).toContain("r.arm_account_slot is distinct from (p_owner ->> '')");
+    expect(body).toContain("r.arm_livemode is distinct from (p_owner -> '')::boolean");
   });
 });
 
@@ -348,6 +410,11 @@ const PLAN_TESTS = [
   "t3_reread_is_hourly_inside_120_days", "t4_never_read_payment_waits_after_turn_on_and_resume", "t5_credential_fingerprint_at_arm",
   "t6_pass_end_stamp", "s7_conflict_with_is_stored", "s8_arm_waits_on_the_state_row_inside_its_budget", "s9_finish_same_refund_is_verified",
   "s12_live_at_5959_paused_at_6000", "f10_closed_and_not_armed", "f5_on_an_ineligible_payment_writes_nothing",
+  // H — the fix round (one group per SQL fix of the post-build panel)
+  "fix_guard_is_owner_only_under_supabase_default_privileges", "fix_release_and_attach_refuse_an_ineligible_payment",
+  "fix_a_read_through_another_credential_does_not_bind", "fix_read_replaced_reports_its_stamp",
+  "fix_a_bulk_stamp_never_moves_a_stamp_back", "fix_parts_ready_ignores_a_function_of_another_owner",
+  "fix_an_unconfirmed_payment_is_first_in_list_a",
 ];
 
 describe("the executable proof", () => {
@@ -362,7 +429,7 @@ describe("the executable proof", () => {
   it("scripts/sql-harness-0359.mjs (PGlite, the REAL 0357 -> 0358 -> 0359) runs green, every group by name", () => {
     const out = execFileSync(process.execPath, ["scripts/sql-harness-0359.mjs"], { encoding: "utf8", timeout: 1_500_000, maxBuffer: 64 * 1024 * 1024 });
     expect(out).not.toContain("FAIL ");
-    expect(out).toMatch(/^PASS 0359: \d+ checks in 80 groups/m);
+    expect(out).toMatch(/^PASS 0359: \d+ checks in 87 groups/m);
     for (const name of PLAN_TESTS) expect(out, name).toMatch(new RegExp(`^ok   GROUP ${name} \\(\\d+ checks`, "m"));
   }, 1_600_000);
 });

@@ -2096,13 +2096,13 @@ await group("s12_live_at_5959_paused_at_6000", async (db) => {
   await claimAgo(db, "59 minutes 59 seconds");
   eq([await st(db, s.p), (await inventory(db)).observation.live], ["known", true], "F3 / F15 at 59:59: live");
   await claimAgo(db, "60 minutes");
-  eq([await st(db, s.p), (await inventory(db)).observation.live], ["paused", false], "F3 / F15 at exactly 60:00: paused");
+  eq([await st(db, s.p), (await inventory(db)).observation.live], ["paused", false], "F3 / F15 sampled a few ms past 60:00: paused (the equality itself, <= in F3 / F13 and > in F15, is pinned on the SQL text by the migration test: a moving clock cannot sample the exact instant)");
   await claimAgo(db, "59 minutes 59 seconds");
   await fx(db, "update public.catering_refund_observation set lease_until = null");
   eq((await rpc(db, "catering_refund_sweep_begin", [50])).resumed, false, "F13 at 59:59: not resumed");
   await claimAgo(db, "60 minutes");
   await fx(db, "update public.catering_refund_observation set lease_until = null");
-  eq((await rpc(db, "catering_refund_sweep_begin", [50])).resumed, true, "F13 at exactly 60:00: resumed (the same comparison as F3)");
+  eq((await rpc(db, "catering_refund_sweep_begin", [50])).resumed, true, "F13 sampled a few ms past 60:00: resumed (the same comparison as F3; the equality is pinned statically)");
 });
 
 await group("f10_closed_and_not_armed", async (db) => {
@@ -2132,6 +2132,153 @@ await group("f5_on_an_ineligible_payment_writes_nothing", async (db) => {
   eq(await stateCount(db), 0, "…and no state row was written");
   eq((await record(db, s.pays[0].id, randomUUID(), {})).result, "read_replaced", "a record on it: read_replaced, nothing written");
   eq(await stateCount(db), 0, "…still no state row");
+});
+
+// ── the fix round (one group per SQL fix; the panel finding each answers is named) ──────────────────────
+await group("fix_guard_is_owner_only_under_supabase_default_privileges", async (db) => {
+  // Fable P2-1. A real Supabase project's default privileges give service_role EXECUTE on what the owner creates in
+  // public; 0357 revoked its trigger guard only from PUBLIC, anon and authenticated. The harness base now has those
+  // defaults, so at 0358 the guard IS executable by service_role, as on prod.
+  const has = async (d, role) => (await one(d, "select has_function_privilege($1, 'public.catering_refund_requests_guard()', 'EXECUTE') as x", [role])).x;
+  eq(await has(db, "service_role"), true, "at 0358 service_role may execute 0357's trigger guard (Supabase's default privileges)");
+  await db.exec(M0359);
+  check(true, "0359 applies on that database (its own 'private = the owner only' assertion passes)");
+  eq([await has(db, "service_role"), await has(db, "anon"), await has(db, "authenticated")], [false, false, false], "after 0359 nobody but the owner may execute the guard");
+  eq((await one(db, `select count(*)::int as n from pg_proc p, lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+      where p.oid = 'public.catering_refund_requests_guard()'::regprocedure and a.grantee <> p.proowner`)).n, 0, "…its ACL holds the owner alone");
+  // The guard still guards: a trigger function needs no EXECUTE for the role whose UPDATE fires it.
+  const w = await world(db);
+  const owner = await w.user("owner", { member: null });
+  const q = await w.quote();
+  const p = await w.pay(q, "full", 10000);
+  const id = await legacyRow(db, { p, quote: q, shop: w.shop, by: owner });
+  await refuses(() => db.query("update public.catering_refund_requests set amount_cents = 1 where id = $1", [id]), "refund_request_immutable", "the guard trigger still fires");
+  // Every NEW object 0359 creates is closed to the API roles although the defaults would have opened it.
+  eq((await one(db, `select count(*)::int as n from pg_class c, lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+      where c.oid in ('public.catering_refund_observed'::regclass, 'public.catering_refund_payment_state'::regclass, 'public.catering_refund_observation'::regclass)
+        and a.grantee <> c.relowner`)).n, 0, "the three new tables: no grantee but the owner, defaults or not");
+}, { upTo: "0358" });
+
+await group("fix_release_and_attach_refuse_an_ineligible_payment", async (db) => {
+  // Astra P2-2. The payment stops being eligible AFTER the fresh read and before the staff exit takes its locks.
+  const s = await armedScene(db);
+  await finish(db, s.reqId, "unconfirmed", null, "timeout", null);
+  const R = refundOf(s.p, 1000, { created: Math.floor(s.armedEpoch) + 1 });
+  const rd = await after24h(db, s.p, [R]);
+  eq([rd.result, await st(db, s.p)], ["complete", "known"], "a fresh complete read; the payment is known");
+  // Main voids the row (its provider_ref kept): no longer paid / refunded.
+  await db.query("update public.catering_payments set status = 'void' where id = $1", [s.p.id]);
+  const f = await figures(db, s.p.id);
+  eq([f.eligible, f.known], [false, true], "F3 now says known and NOT eligible");
+  await raises(() => release(db, s.owner, s.reqId, rd.read_token), "payment_not_eligible", "release on an ineligible payment");
+  await raises(() => attach(db, s.owner, s.reqId, R.id, rd.read_token), "payment_not_eligible", "attach on an ineligible payment");
+  const row = await requestRow(db, s.reqId);
+  eq([row.status, row.resolved_by], ["pending", null], "the request stays reserved and unresolved (the CC exit)");
+  eq((await one(db, "select count(*)::int as n from public.audit_log where action in ('catering.refund.release', 'catering.refund.attach')")).n, 0, "no audit row was written");
+  // Eligible again: the same exits work (the refusal was about eligibility, nothing else).
+  await db.query("update public.catering_payments set status = 'paid' where id = $1", [s.p.id]);
+  eq((await attach(db, s.owner, s.reqId, R.id, rd.read_token)).result, "attached", "eligible again: the attach goes through");
+});
+
+await group("fix_a_read_through_another_credential_does_not_bind", async (db) => {
+  // Astra P2-3. A unique, post-arm refund naming the request, retrieved by a read made through ANOTHER credential.
+  const s = await armedScene(db);
+  await finish(db, s.reqId, "unconfirmed", null, "timeout", null);
+  const R = refundOf(s.p, 1000, { request: s.reqId, created: Math.floor(s.armedEpoch) + 1 });
+  for (const [what, over] of [["another fingerprint", { fp: "fedcba9876543210" }], ["another slot", { slot: "location" }], ["another mode", { livemode: true }]]) {
+    const r = await read(db, s.p, { refunds: await current(db, [R]), owner: ownerOf(s.p, over) });
+    eq([r.result, r.bound], ["complete", []], `${what}: the read is complete and binds NOTHING`);
+    eq(r.held.map((h) => [h.request_id, h.refund_id, h.reason]), [[s.reqId, R.id, "credential_changed"]], `${what}: the candidate is reported as held (credential_changed)`);
+    const row = await requestRow(db, s.reqId);
+    eq([row.status, row.stripe_refund_id], ["pending", null], `${what}: the request is still unconfirmed and blocks the payment`);
+  }
+  eq((await one(db, "select kind from public.catering_refund_claims($1) where refund_id = $2", [s.p.id, R.id])).kind, "candidate", "the refund is still the unique candidate (mirrored and counted)");
+  const f = await figures(db, s.p.id);
+  eq([f.counted, f.in_flight, f.blocked], [1000, 1000, true], "the money is held twice (the mirrored refund AND the request): the safe side");
+  // The staff exits refuse it too while the credential differs (proven in t5); the ARM's own credential binds it.
+  const r2 = await read(db, s.p, { refunds: await current(db, [R]) });
+  eq([r2.bound, r2.held], [[{ request_id: s.reqId, refund_id: R.id }], []], "a read through the arm's own credential binds it");
+  // A row 0357's sender attempted recorded no credential: a read still binds it (the header says so).
+  const d2 = await fresh();
+  const s2 = await scene(d2, { parts: false });
+  const leg = await legacyRow(d2, { p: s2.p, quote: s2.q, shop: s2.w.shop, by: s2.owner, status: "pending", amount: 700 });
+  await fx(d2, "update public.catering_refund_requests set create_armed_at = clock_timestamp() - interval '2 hours', arm_payment_intent = $2, attempts = 1, first_attempt_at = clock_timestamp() - interval '2 hours' where id = $1", [leg, s2.p.pi]);
+  const L = refundOf(s2.p, 700, { request: leg, created: Math.floor(Date.now() / 1000) - 600 });
+  const r3 = await read(d2, s2.p, { refunds: [L], owner: ownerOf(s2.p, { fp: "aaaaaaaaaaaaaaaa" }) });
+  eq([r3.bound, r3.held], [[{ request_id: leg, refund_id: L.id }], []], "a legacy armed row (no fingerprint recorded) is bound by a read, as before");
+});
+
+await group("fix_read_replaced_reports_its_stamp", async (db) => {
+  // Opus P3-5 / Astra P3-8. F6 step 2 reads its row count and says whether the dirty mark was written.
+  const s = await scene(db, { parts: false });
+  eq((await read(db, s.p)).result, "complete", "a complete read");
+  await elapse(db, "6 minutes");
+  await keepAlive(db);
+  eq(await st(db, s.p), "known", "known");
+  const a = await begin(db, s.p.id);
+  const b = await begin(db, s.p.id);
+  const late = await record(db, s.p.id, a.read_id, { owner: ownerOf(s.p), lists: listsOf([]), refunds: [] });
+  eq([late.result, late.stamped], ["read_replaced", true], "the replaced read's record: read_replaced, stamped = true (row count 1)");
+  eq((await stateRow(db, s.p.id)).last_attempt_result, "read_replaced", "…and the attempt says so");
+  eq((await record(db, s.p.id, b.read_id, { owner: ownerOf(s.p), lists: listsOf([]), refunds: [] })).result, "complete", "the open read still records");
+  eq(await st(db, s.p), "dirty", "the payment is not known (two stamps since the last settled read)");
+  // No state row at all (a payment never begun): nothing to stamp, and the answer says so.
+  const o = await another(db, s);
+  const none = await record(db, o.p.id, randomUUID(), {});
+  eq([none.result, none.stamped], ["read_replaced", false], "no state row: read_replaced, stamped = false (never 'done' on zero rows)");
+});
+
+await group("fix_a_bulk_stamp_never_moves_a_stamp_back", async (db) => {
+  // Fable P3-1. A stamp that is LATER than the bulk stamp's own instant (written by an arm / finish / record that
+  // committed while the bulk statement waited for the row) is kept.
+  const s = await scene(db, { parts: false, pays: [["full", 10000], ["full", 10000]] });
+  for (const p of s.pays) await read(db, p);
+  const [p1, p2] = s.pays;
+  await fx(db, "update public.catering_refund_payment_state set dirty_since = clock_timestamp() + interval '2 minutes' where payment_id = $1", [p1.id]);
+  await fx(db, "update public.catering_refund_payment_state set dirty_since = null where payment_id = $1", [p2.id]);
+  const later = (await stateRow(db, p1.id)).dirty_since;
+  await rpc(db, "catering_refund_observe_set", [true]);
+  eq((await stateRow(db, p1.id)).dirty_since, later, "F17: the later stamp stands");
+  check((await stateRow(db, p2.id)).dirty_since !== null, "F17: a row with no stamp is stamped");
+  await fx(db, "update public.catering_refund_observation set lease_until = null, last_claim_at = clock_timestamp() - interval '2 hours'");
+  eq((await rpc(db, "catering_refund_sweep_begin", [50])).resumed, true, "the sweep resumes");
+  eq((await stateRow(db, p1.id)).dirty_since, later, "F13: the later stamp stands");
+  // The single-row stamps keep it too.
+  const b = await begin(db, p1.id);
+  await record(db, p1.id, b.read_id, { result: "list_failed" });
+  eq((await stateRow(db, p1.id)).dirty_since, later, "F6 (a read that did not end complete): the later stamp stands");
+});
+
+await group("fix_parts_ready_ignores_a_function_of_another_owner", async (db) => {
+  // Opus P3-4. F4 runs, and believes, only a readiness function owned by its own owner.
+  const ready = async () => (await one(db, "select public.catering_refund_parts_ready() as x")).x;
+  await db.exec(`create role stranger;
+    create table public.fx_ran (n int);
+    grant insert on public.fx_ran to stranger; grant create on schema public to stranger;
+    set role stranger;
+    create function public.catering_refund_b2_ready() returns boolean language plpgsql as $$ begin insert into public.fx_ran values (1); return true; end $$;
+    create function public.catering_refund_b3_ready() returns boolean language sql as $$ select true $$;
+    reset role;`);
+  eq(await ready(), false, "two readiness functions that answer true but belong to another role: the gate stays shut");
+  eq((await one(db, "select count(*)::int as n from public.fx_ran")).n, 0, "…and the stranger's function was never executed");
+  await db.exec("set role stranger; drop function public.catering_refund_b2_ready(); drop function public.catering_refund_b3_ready(); reset role;");
+  await withPartsReady(db);
+  eq(await ready(), true, "the same two functions created by the owner open it");
+  await db.exec("drop function public.catering_refund_b3_ready(); set role stranger; create function public.catering_refund_b3_ready() returns boolean language sql as $$ select true $$; reset role;");
+  eq(await ready(), false, "one of the two owned by another role: shut");
+});
+
+await group("fix_an_unconfirmed_payment_is_first_in_list_a", async (db) => {
+  // Opus P3-2. With more work than the list's limit, a payment with an armed unresolved request is never left out.
+  const s = await scene(db, { pays: Array.from({ length: 6 }, () => ["full", 10000]) });
+  const o = await another(db, s);
+  const t = await tap(db, { actor: s.owner, quoteId: o.q, payments: [o.p], amount: 100 });
+  await arm(db, t.reserved.requests[0]);
+  // The unconfirmed payment was read a moment ago (attempted LAST); six others were never read (attempted never).
+  const due = await rpc(db, "catering_refund_sweep_due", [3]);
+  eq(due.a.length, 3, "the list is cut at its limit (3 of 7)");
+  eq(due.a[0], o.p.id, "the payment with the armed unresolved request is FIRST, although it is the most recently attempted");
+  eq([due.counts.a_due, due.counts.unconfirmed], [7, 1], "seven due in all, one unconfirmed");
 });
 
 // ── the dispatch ────────────────────────────────────────────────────────────────────────────────────────────

@@ -46,6 +46,12 @@ export async function base({ upTo = "0359" } = {}) {
   const db = new PGlite();
   await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
     grant usage on schema public to anon, authenticated, service_role;
+    -- What a real Supabase project has (fix round, Fable P2-1): its DEFAULT PRIVILEGES give the three API roles every
+    -- privilege on what the owner creates in public. So a function 0357 created and revoked only from PUBLIC, anon and
+    -- authenticated (its trigger guard) is still executable by service_role here, exactly as on prod.
+    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
     create table public.locations (id uuid primary key default gen_random_uuid(), code text, active boolean not null default true);
     create table public.users (id uuid primary key default gen_random_uuid(), role text not null, active boolean not null default true, name text);
     create table public.user_locations (user_id uuid not null references public.users(id), location_id uuid not null references public.locations(id),

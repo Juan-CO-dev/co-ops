@@ -593,8 +593,9 @@ begin
 end $$;
 
 -- ── F4 The B2 / B3 database gate [DR2] ──────────────────────────────────────────────────────────────────
--- True only when BOTH later parts have installed their readiness function, each returns boolean, and each answers
--- true. A missing function, another return type, a set, NULL, false or ANY error is false. False today.
+-- True only when BOTH later parts have installed their readiness function, each returns boolean, each is owned by
+-- this function's owner, and each answers true. A missing function, another owner, another return type, a set, NULL,
+-- false or ANY error is false. False today.
 create function public.catering_refund_parts_ready() returns boolean
 language plpgsql stable security definer set search_path = pg_catalog, public as $$
 declare
@@ -605,7 +606,10 @@ begin
   foreach f in array array['public.catering_refund_b2_ready()', 'public.catering_refund_b3_ready()'] loop
     v_oid := to_regprocedure(f);
     if v_oid is null then return false; end if;
-    if not exists (select 1 from pg_proc p where p.oid = v_oid and p.prorettype = 'boolean'::regtype and not p.proretset) then
+    -- Boolean, not a set, and OWNED BY THIS FUNCTION'S OWNER: a function of that name made by any other role is
+    -- never executed here (it would run with the owner's rights) and never opens the gate.
+    if not exists (select 1 from pg_proc p where p.oid = v_oid and p.prorettype = 'boolean'::regtype and not p.proretset
+                    and p.proowner = (select g.proowner from pg_proc g where g.oid = 'public.catering_refund_parts_ready()'::regprocedure)) then
       return false;
     end if;
     begin
@@ -714,9 +718,10 @@ end $$;
 -- Scope = F3-eligible payments. ONE set-based pass over the ledger (the rows newer than the oldest complete read in
 -- scope, less settle), never one scan per payment [P3-7]; `ledger_rows_read` says how many. It classifies each
 -- payment by F3's own rule (the harness holds the two equal), with observation taken as live: F13 has just claimed.
---   A (needs a read now; least recently attempted first): never read, or not known, and a read begun now could make
---     it known (the settle interval after its dirty instant has passed); or an armed unresolved request exists (every
---     run); or coverage cannot be proven and the last attempt is older than 20 hours.
+--   A (needs a read now; a payment with an armed unresolved request FIRST, so the list's limit can never starve it;
+--     then least recently attempted first): never read, or not known, and a read begun now could make it known (the
+--     settle interval after its dirty instant has passed); or an armed unresolved request exists (every run); or
+--     coverage cannot be proven and the last attempt is older than 20 hours.
 --   C (the re-read [T3]; oldest read first): known, last complete read started 45 minutes ago or more, activity
 --     within 120 days (the latest of paid_at, a mirrored refund's created / status change, a request's requested_at).
 -- A payment with a read in flight (opened less than 15 minutes ago, not recorded) is in neither list: beginning
@@ -795,7 +800,7 @@ begin
                 else 'known' end as st
       from j),
   a as (
-    select k.id, k.last_attempt_at from k
+    select k.id, k.last_attempt_at, k.unconfirmed from k
      where not k.in_flight
        and (   (k.st in ('never_read', 'dirty') and (k.dirty_at is null or (k.dirty_at <> 'infinity'::timestamptz and v_now >= k.dirty_at + v_settle)))
             or k.unconfirmed
@@ -805,8 +810,9 @@ begin
      where not k.in_flight and k.st = 'known' and k.read_at <= v_now - v_reread
        and k.activity_at > v_now - interval '120 days')
   select jsonb_build_object(
-           'a', coalesce((select jsonb_agg(x.id order by x.last_attempt_at asc nulls first, x.id)
-                            from (select a.id, a.last_attempt_at from a order by a.last_attempt_at asc nulls first, a.id limit v_limit) x), '[]'::jsonb),
+           'a', coalesce((select jsonb_agg(x.id order by x.unconfirmed desc, x.last_attempt_at asc nulls first, x.id)
+                            from (select a.id, a.last_attempt_at, a.unconfirmed from a
+                                   order by a.unconfirmed desc, a.last_attempt_at asc nulls first, a.id limit v_limit) x), '[]'::jsonb),
            'c', coalesce((select jsonb_agg(x.id order by x.read_at, x.id)
                             from (select c.id, c.read_at from c order by c.read_at, c.id limit v_limit) x), '[]'::jsonb),
            'counts', jsonb_build_object(
@@ -854,7 +860,7 @@ begin
   get diagnostics v_rows = row_count;
   if v_rows <> 1 then raise exception 'observation_row_missing' using errcode = 'P0001'; end if;
   if p_on then
-    update public.catering_refund_payment_state x set dirty_since = v_now;
+    update public.catering_refund_payment_state x set dirty_since = greatest(x.dirty_since, v_now);
     get diagnostics v_n = row_count;
   end if;
   return jsonb_build_object('transitions', o.transitions + 1, 'observe_on', p_on, 'transitioned_at', v_now, 'stamped', v_n);
@@ -927,7 +933,8 @@ end $$;
 --   p_lists   [ { by: 'payment_intent' | 'charge', terminal: bool, ids: [...] } ]   (the app attests the terminal page)
 --   p_refunds [ { id, amount, currency, payment_intent, charge, status, created, request_id } ]  RETRIEVED objects only;
 --             request_id = metadata.refund_request_id as retrieved (a CLAIM, never proof)
---   result    complete | not_complete (+ reason) | read_replaced
+--   result    complete (+ bound, + held: candidates NOT bound because the read's credential is not the arm's [T5])
+--             | not_complete (+ reason) | read_replaced (+ stamped)
 -- COMPLETE (decided here, from what the read hands over): p_result = 'complete'; the owner is whole and its
 -- PaymentIntent is the row's; both lists are present and terminal; every listed id, every id already mirrored for the
 -- payment and every refund id a request holds was retrieved; nothing failed verification or belongs elsewhere.
@@ -959,6 +966,7 @@ declare
   v_mirrored integer := 0;
   v_token uuid;
   v_bound jsonb := '[]'::jsonb;
+  v_held jsonb := '[]'::jsonb;
   v_linked bigint := 0;
   v_cand_n bigint;
   v_cand text;
@@ -977,10 +985,13 @@ begin
   if s.payment_id is null or s.open_read_id is distinct from p_read_id then
     if s.payment_id is not null then
       update public.catering_refund_payment_state y
-         set dirty_since = v_now, last_attempt_at = v_now, last_attempt_result = 'read_replaced', last_attempt_conflict_with = null
+         set dirty_since = greatest(y.dirty_since, v_now), last_attempt_at = v_now, last_attempt_result = 'read_replaced',
+             last_attempt_conflict_with = null
        where y.payment_id = p_payment_id;
+      get diagnostics v_n = row_count;
     end if;
-    return jsonb_build_object('result', 'read_replaced', 'reason', 'read_replaced');
+    -- `stamped` says whether the dirty mark was written (row count read): a caller never takes it on trust.
+    return jsonb_build_object('result', 'read_replaced', 'reason', 'read_replaced', 'stamped', coalesce(v_n, 0) = 1);
   end if;
 
   -- 3. This is the payment's open read; its start is the database's own value.
@@ -1132,7 +1143,7 @@ begin
   if v_reason is not null then
     -- 8. Every read that does not end complete marks the payment dirty, durably, and closes its slot.
     update public.catering_refund_payment_state y
-       set dirty_since = v_now, last_attempt_at = v_now, last_attempt_result = left(v_reason, 40),
+       set dirty_since = greatest(y.dirty_since, v_now), last_attempt_at = v_now, last_attempt_result = left(v_reason, 40),
            last_attempt_conflict_with = v_conflict,
            open_read_id = null, open_read_started_at = null, open_read_transitions = null
      where y.payment_id = p_payment_id and y.open_read_id = p_read_id;
@@ -1163,14 +1174,23 @@ begin
 
   -- BIND [Q2] [T1], only now, inside a read that ended complete: the UNIQUE candidate (catering_refund_claims).
   for r in
-    select q.id from public.catering_refund_requests q
+    select q.id, q.arm_account_slot, q.arm_livemode, q.arm_credential_fp from public.catering_refund_requests q
      where q.payment_id = p_payment_id and q.status = 'pending' and q.create_armed_at is not null and q.stripe_refund_id is null
      order by q.id
   loop
     select count(*), min(c.refund_id) into v_cand_n, v_cand
       from public.catering_refund_claims(p_payment_id) c join public.catering_refund_observed m on m.refund_id = c.refund_id
      where c.kind = 'candidate' and m.meta_request_id = r.id;
-    if v_cand_n = 1 then
+    -- [T5] A read binds by itself only when it was made through the credential the ARM recorded (slot, mode and
+    -- fingerprint). Through any other credential the candidate is left unbound and reported (`held`): release and
+    -- attach refuse `credential_changed` too, so that request goes to CC. A row 0357's sender attempted recorded no
+    -- credential and is bound as before (prod is expected to hold none).
+    if v_cand_n = 1 and r.arm_credential_fp is not null
+       and (r.arm_credential_fp is distinct from (p_owner ->> 'credential_fp')
+            or r.arm_account_slot is distinct from (p_owner ->> 'account_slot')
+            or r.arm_livemode is distinct from (p_owner -> 'livemode')::boolean) then
+      v_held := v_held || jsonb_build_object('request_id', r.id, 'refund_id', v_cand, 'reason', 'credential_changed');
+    elsif v_cand_n = 1 then
       select m.status into v_cand_status from public.catering_refund_observed m where m.refund_id = v_cand;
       update public.catering_refund_requests q
          set status = 'submitted', stripe_refund_id = v_cand, stripe_status = v_cand_status, settled_at = v_now, updated_at = v_now
@@ -1194,7 +1214,7 @@ begin
   get diagnostics v_linked = row_count;
 
   return jsonb_build_object('result', 'complete', 'reason', null, 'read_token', v_token, 'started_at', v_start,
-                            'mirrored', v_mirrored, 'bound', v_bound, 'linked', v_linked, 'conflict_with', null);
+                            'mirrored', v_mirrored, 'bound', v_bound, 'held', v_held, 'linked', v_linked, 'conflict_with', null);
 end $$;
 
 -- ── F7 The panel's read model: stored state only, zero Stripe calls, no token ───────────────────────────
@@ -1496,7 +1516,7 @@ begin
                               'stripe_refund_id', r.stripe_refund_id);
   end if;
   -- After the checks, so they stay meaningful: our own arm is a change on this payment.
-  update public.catering_refund_payment_state x set dirty_since = v_now where x.payment_id = v_pid;
+  update public.catering_refund_payment_state x set dirty_since = greatest(x.dirty_since, v_now) where x.payment_id = v_pid;
   get diagnostics v_n = row_count;
   if v_n <> 1 then raise exception 'refund_arm_defect' using errcode = 'P0001'; end if;
   return jsonb_build_object('result', 'armed', 'request_id', p_request_id, 'payment_id', v_pid, 'quote_id', r.quote_id,
@@ -1542,7 +1562,7 @@ begin
   v_now := clock_timestamp();
   -- The unconditional dirty stamp (census allowlist: an upsert under the payment lock).
   insert into public.catering_refund_payment_state as x (payment_id, dirty_since) values (v_pid, v_now)
-  on conflict (payment_id) do update set dirty_since = excluded.dirty_since;
+  on conflict (payment_id) do update set dirty_since = greatest(x.dirty_since, excluded.dirty_since);
   select * into r from public.catering_refund_requests q where q.id = p_request_id;
   v_id := case when p_outcome = 'created' and p_refund is not null and jsonb_typeof(p_refund) = 'object' then p_refund ->> 'id' end;
 
@@ -1638,6 +1658,7 @@ end $$;
 --   finding_not_releasable anything but `no_request` (Stripe's request log shows no refund request with this key) or
 --                          `request_failed` (it shows the request answered with an error and no refund); `unclear`
 --                          is refused: a timeout or an unreadable log cannot establish that nothing was sent
+--   payment_not_eligible   the payment is no longer paid / refunded Stripe money with a PaymentIntent: only CC
 --   figures_stale          p_read_token is not the stored token, or that read started before create_armed_at + 24 h
 --                          or longer ago than the fresh interval, or the payment is not `known`
 --   credential_changed     the account slot, mode or credential fingerprint that read resolved is not the one the arm
@@ -1682,6 +1703,11 @@ begin
     raise exception 'finding_not_releasable' using errcode = 'P0001';
   end if;
   select * into f from public.catering_refund_payment_figures(v_pid);
+  -- The payment must still be one B1 refunds at all (paid or refunded, Stripe, a PaymentIntent): a request whose
+  -- payment stopped being eligible has only the CC exit (runbook step 6), whatever its last read said.
+  if not coalesce(f.o_eligible, false) then
+    raise exception 'payment_not_eligible' using errcode = 'P0001';
+  end if;
   if not coalesce(
            s.payment_id is not null and p_read_token is not null and p_read_token = s.last_complete_read_token
        and s.last_complete_read_started_at >= r.create_armed_at + interval '24 hours'
@@ -1724,6 +1750,7 @@ end $$;
 -- It sends nothing and creates nothing at Stripe. The same locks as F12. Refusals RAISE by name:
 --   forbidden             F12's roles
 --   not_attachable        the request is not pending, armed and unbound
+--   payment_not_eligible  as F12
 --   figures_stale         p_read_token is not the stored token, or that read started longer ago than the fresh
 --                         interval, or the payment is not `known`
 --   credential_changed    as F12 [T5]
@@ -1763,6 +1790,11 @@ begin
     raise exception 'not_attachable' using errcode = 'P0001', detail = r.status;
   end if;
   select * into f from public.catering_refund_payment_figures(v_pid);
+  -- The payment must still be one B1 refunds at all (paid or refunded, Stripe, a PaymentIntent): a request whose
+  -- payment stopped being eligible has only the CC exit (runbook step 6), whatever its last read said.
+  if not coalesce(f.o_eligible, false) then
+    raise exception 'payment_not_eligible' using errcode = 'P0001';
+  end if;
   if not coalesce(
            s.payment_id is not null and p_read_token is not null and p_read_token = s.last_complete_read_token
        and s.last_complete_read_started_at > v_now - public.catering_refund_fresh_interval()
@@ -1773,11 +1805,12 @@ begin
      or s.account_slot is distinct from r.arm_account_slot or s.livemode is distinct from r.arm_livemode then
     raise exception 'credential_changed' using errcode = 'P0001';
   end if;
-  if not exists (select 1 from public.catering_refund_claims(v_pid) c
-                  where c.refund_id = p_refund_id and c.attachable_to = p_request_id) then
+  -- The mirror row is locked BEFORE the request row is written (the one lock order: state -> mirror -> request).
+  select * into m from public.catering_refund_observed x where x.refund_id = p_refund_id and x.payment_id = v_pid for update;
+  if not found or not exists (select 1 from public.catering_refund_claims(v_pid) c
+                               where c.refund_id = p_refund_id and c.attachable_to = p_request_id) then
     raise exception 'refund_not_attachable' using errcode = 'P0001';
   end if;
-  select * into m from public.catering_refund_observed x where x.refund_id = p_refund_id;
 
   update public.catering_refund_requests q
      set status = 'submitted', stripe_refund_id = p_refund_id, stripe_status = m.status,
@@ -1833,7 +1866,7 @@ begin
             or o.last_claim_at <= v_now - public.catering_refund_liveness_interval()
             or o.last_claim_transitions is distinct from o.transitions;
   if v_resumed then
-    update public.catering_refund_payment_state x set dirty_since = v_now;
+    update public.catering_refund_payment_state x set dirty_since = greatest(x.dirty_since, v_now);
     get diagnostics v_rows = row_count;
   end if;
   update public.catering_refund_observation x
@@ -1988,7 +2021,10 @@ begin
     execute format('grant execute on function public.%s to service_role', f);
   end loop;
 end $$;
-revoke all on function public.catering_refund_requests_guard() from public, anon, authenticated;
+-- The guard is a trigger function: nobody but the owner needs EXECUTE on it. On Supabase the default privileges gave
+-- service_role EXECUTE when 0357 created it, CREATE OR REPLACE keeps that ACL, and 0357 / 0358 left it in place: it is
+-- withdrawn here, by name, so the assertion below ("private = the owner only") holds on a real project as well.
+revoke all on function public.catering_refund_requests_guard() from public, anon, authenticated, service_role;
 
 -- ── Assertions (raise = nothing in this file is kept) ───────────────────────────────────────────────────
 do $$
