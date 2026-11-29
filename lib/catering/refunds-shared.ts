@@ -19,6 +19,7 @@
  * = main, byte for byte.
  */
 import type { RoleCode } from "@/lib/roles";
+import type { RefundCustomerEmailLine } from "@/lib/catering/refund-notices-shared";
 
 // ── The switches ───────────────────────────────────────────────────────────────────────────────────────
 /** The panel / create switch. Read on the server only and passed to the client as a prop. UNCHANGED from 0357's step. */
@@ -539,6 +540,19 @@ export interface RefundSummary {
   requests: RefundRequestView[];
   totals: RefundTotals;
   generatedAt: string | null;
+  /**
+   * Part B2 (0362): the customer-email state of each Stripe refund and the shop's coverage gaps. ABSENT when 0362 is
+   * not installed (the panel is then B1's, byte for byte); `status: "unavailable"` when its read failed.
+   */
+  notices?: RefundSummaryNotices;
+}
+
+/** Part B2's block of the panel's summary (lib/catering/refund-notices-read.ts maps it). Never an address. */
+export interface RefundSummaryNotices {
+  status: "ok" | "unavailable";
+  noticesOn: boolean;
+  refunds: Array<{ refundId: string; line: RefundCustomerEmailLine; tell: boolean }>;
+  coverageGaps: number;
 }
 
 /** Totals over the payments: null figures unless every eligible payment is known. */

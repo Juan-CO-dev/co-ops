@@ -104,6 +104,9 @@ export const DESTRUCTIVE_ACTIONS = [
   // mode they read), or attached a Stripe refund they retrieved to it. Either decides whether money is still owed.
   "catering.refund.release",
   "catering.refund.attach",
+  // Catering refunds Part B2 — SQL-only (migration 0362 catering_refund_notices_set; destructive literally true): the
+  // operator RECORDED customer and staff refund email ON or OFF (the database row is the authority every send obeys).
+  "catering.refund.notices_switch",
   // W23/B129, owner decision W23-4 b — SQL-only (migration 0330): an EMPTY duplicate catering company
   // (no domain, no contact, a same-name company created after it) is switched off (active = false,
   // reversible). One row per company, destructive literally true, actor_context migration_apply.

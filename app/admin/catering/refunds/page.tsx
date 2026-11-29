@@ -10,11 +10,16 @@
  *   3. Owner / CGS BY ROLE (never by level); anyone else gets the house admin refusal (back to the catering hub, as
  *      the sibling catering admin pages do).
  * It shows ids, cents, states, reasons and instants only: no customer or staff data.
+ *
+ * Part B2 (0362): with CATERING_REFUNDS=1 a "Notices" section follows (0362 `catering_refund_notice_inventory`, one
+ * more read; counts and instants only, never an address). With CATERING_REFUNDS unset, or 0362 not installed, the
+ * page is B1's, byte for byte.
  */
 import { notFound, redirect } from "next/navigation";
 
 import { PageHeader } from "@/components/ui/PageHeader";
-import { cateringRefundsObserveOn } from "@/lib/catering/refunds-shared";
+import { cateringRefundsObserveOn, cateringRefundsOn } from "@/lib/catering/refunds-shared";
+import { loadRefundNoticeInventory, type RefundNoticeInventory, type RefundNoticeInventoryResult } from "@/lib/catering/refund-notices-read";
 import { REFUND_INVENTORY_COUNTS, loadRefundInventory, type RefundInventory, type RefundInventoryResult } from "@/lib/catering/refund-inventory";
 import { formatCents, formatDateLabel, formatTime } from "@/lib/i18n/format";
 import { serverT } from "@/lib/i18n/server";
@@ -41,6 +46,14 @@ export default async function CateringRefundsInventoryPage() {
   } catch {
     // A failed read is said, never shown as an empty inventory.
   }
+  let notices: RefundNoticeInventoryResult | null = null;
+  if (cateringRefundsOn(process.env)) {
+    try {
+      notices = await loadRefundNoticeInventory(process.env);
+    } catch {
+      notices = { status: "unavailable" };
+    }
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -52,6 +65,10 @@ export default async function CateringRefundsInventoryPage() {
       ) : (
         <InventoryView inv={result.inventory} lang={lang} />
       )}
+      {notices?.status === "unavailable" && (
+        <p role="alert" className="text-sm font-semibold text-co-cta-text" data-testid="inventory-notices-unavailable">{t("admin.cateringRefunds.notices.unavailable")}</p>
+      )}
+      {notices?.status === "ok" && <NoticesView n={notices.inventory} lang={lang} />}
     </div>
   );
 }
@@ -163,5 +180,61 @@ function InventoryView({ inv, lang }: { inv: RefundInventory; lang: Language }) 
         <p className="text-sm text-co-text">{t("admin.cateringRefunds.signoff.rule")}</p>
       </section>
     </div>
+  );
+}
+
+/** Part B2's "Notices" section: counts and instants only (activation checklist steps 1, 5 and 6). */
+function NoticesView({ n, lang }: { n: RefundNoticeInventory; lang: Language }) {
+  const t = (key: TranslationKey, params?: TranslationParams) => serverT(lang, key, params);
+  const when = (iso: string | null) => (iso ? `${formatDateLabel(etCalendarDate(iso), lang)} ${formatTime(iso, lang)}` : t("admin.cateringRefunds.never"));
+  const section = "co-card flex flex-col gap-2 p-4";
+  const h = "text-sm font-bold uppercase tracking-[0.14em] text-co-text-dim";
+  const dt = "text-[11px] font-bold uppercase tracking-[0.12em] text-co-text-dim";
+  const lines = Object.entries(n.byKindState).sort(([a], [b]) => a.localeCompare(b));
+  const pairs: Array<[TranslationKey, string]> = [
+    ["admin.cateringRefunds.notices.last_claim", when(n.lastClaimAt)],
+    ["admin.cateringRefunds.notices.last_pass", when(n.lastPassEndedAt)],
+    ["admin.cateringRefunds.notices.last_observe", when(n.lastObserveAt)],
+    ["admin.cateringRefunds.notices.sightings", String(n.sightings)],
+    ["admin.cateringRefunds.notices.unsighted", String(n.unsightedRefunds)],
+    ["admin.cateringRefunds.notices.possibly_sent", String(n.possiblySent)],
+    ["admin.cateringRefunds.notices.oldest_possibly_sent", when(n.oldestPossiblySentAt)],
+    ["admin.cateringRefunds.notices.overdue", String(n.overdue1h)],
+    ["admin.cateringRefunds.notices.oldest_due", when(n.oldestDueAt)],
+    ["admin.cateringRefunds.notices.staff_not_sent", String(n.staffNotSent)],
+    ["admin.cateringRefunds.notices.staff_withheld", String(n.staffWithheld)],
+    ["admin.cateringRefunds.notices.staff_uncertain", String(n.staffUncertain)],
+    ["admin.cateringRefunds.notices.released", String(n.requestsReleased)],
+    ["admin.cateringRefunds.notices.never_sent", String(n.requestsNeverSent)],
+    ["admin.cateringRefunds.notices.rerender", String(n.lastPassCounts?.rerender ?? 0)],
+  ];
+  return (
+    <section className={section} data-testid="inventory-notices">
+      <h2 className={h}>{t("admin.cateringRefunds.notices.heading")}</h2>
+      <p className={`text-sm font-semibold ${n.noticesOn ? "text-co-text" : "text-co-cta-text"}`} data-testid="inventory-notices-state">
+        {n.noticesOn ? t("admin.cateringRefunds.notices.on", { when: when(n.onSince) }) : t("admin.cateringRefunds.notices.off")}
+      </p>
+      <p className="text-xs text-co-text-muted">{t(n.installed ? "admin.cateringRefunds.notices.installed" : "admin.cateringRefunds.notices.drifted")}</p>
+      <p className="text-xs text-co-text-muted" data-testid="inventory-notices-reply-to">
+        {t(n.replyToConfigured ? "admin.cateringRefunds.notices.reply_to_set" : "admin.cateringRefunds.notices.reply_to_unset")}
+      </p>
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
+        {pairs.map(([k, v]) => (
+          <div key={k} className="contents">
+            <dt className={dt}>{t(k)}</dt>
+            <dd className="text-co-text">{v}</dd>
+          </div>
+        ))}
+      </dl>
+      <h3 className={dt}>{t("admin.cateringRefunds.notices.by_state")}</h3>
+      {lines.length === 0 ? (
+        <p className="text-xs text-co-text-muted">{t("admin.cateringRefunds.notices.none")}</p>
+      ) : (
+        <ul className="flex flex-col gap-1 font-mono text-xs text-co-text" data-testid="inventory-notices-by-state">
+          {lines.map(([k, v]) => <li key={k}>{`${k} ${v}`}</li>)}
+        </ul>
+      )}
+      <p className="text-xs text-co-text-muted">{t("admin.cateringRefunds.notices.baseline", { n: Object.values(n.baselineByKind).reduce((a, b) => a + b, 0) })}</p>
+    </section>
   );
 }

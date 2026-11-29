@@ -139,7 +139,7 @@ export async function pass(db, ctx = {}) {
       const d = await rpc(db, "catering_refund_notice_decide", [row.notice_id, b.claim_id, row.address_fp ?? null, row.principal ?? null, outcome]);
       log.steps.push(["decide", d]);
       if (d.result !== "decided" || d.state !== "scheduled" || row.kind === "customer_receipt") continue;
-      row = await rpc(db, "catering_refund_notice_render", [row.notice_id]);
+      row = { ...row, state: "scheduled", decided: true }; // as the app's worker: decide froze exactly this address
     }
     if (!["scheduled", "deferred", "possibly_sent"].includes(row.state)) continue;
     let token = null;
