@@ -20,7 +20,9 @@
 -- PRE-FLIGHT (refuses by name, changes nothing): 0359 is not installed; either function missing or overloaded; a live
 --   body that is already this file's ("already applied") or is not 0359's by BOTH fingerprints (0358's convention: a
 --   later definer exists, re-emit from it); a mode, search_path, language, return type or privilege class that is not
---   0359's.
+--   0359's; a declared attribute that is not 0359's (STRICT, volatility, PARALLEL, LEAKPROOF, SECURITY DEFINER, the SET
+--   configuration: 0359 declared none of the first four, so NOT STRICT, VOLATILE, PARALLEL UNSAFE, NOT LEAKPROOF), so a
+--   later ALTER FUNCTION is never silently undone by CREATE OR REPLACE.
 -- LOCKS: none on any table (CREATE OR REPLACE FUNCTION rewrites the two pg_proc rows). A sweep already running keeps the
 --   old body for its own call; the next run uses this one.
 -- DEPENDS ON: 0359 (applied to sim and prod). Independent of 0362 (B2): 0362 neither re-emits nor fingerprints these two
@@ -38,6 +40,8 @@ declare
   fp record;
   v_house text;
   v_exact text;
+  v_attrs text;
+  fp_ok boolean;
 begin
   if to_regclass('public.catering_refund_observation') is null or to_regclass('public.catering_refund_payment_state') is null then
     raise exception '0363: 0359 is not applied (catering_refund_observation / catering_refund_payment_state missing)';
@@ -66,6 +70,17 @@ begin
                    and replace(p.proconfig[1], ' ', '') = 'search_path=pg_catalog,public'
               from pg_proc p where p.oid = ('public.' || fp.sig)::regprocedure) then
       raise exception '0363: public.% is not 0359''s SECURITY DEFINER plpgsql jsonb function with search_path pg_catalog, public', fp.sig;
+    end if;
+    -- 0359's declared attributes (CREATE OR REPLACE below resets every one of them to what this file declares).
+    select format('STRICT %s, volatility %s, parallel %s, LEAKPROOF %s, SECURITY DEFINER %s, config %s', p.proisstrict::text, p.provolatile,
+                  p.proparallel, p.proleakproof::text, p.prosecdef::text, coalesce(p.proconfig::text, 'none')),
+           (not p.proisstrict and p.provolatile = 'v' and p.proparallel = 'u' and not p.proleakproof and p.prosecdef
+                     and p.proconfig is not null and array_length(p.proconfig, 1) = 1
+                     and replace(p.proconfig[1], ' ', '') = 'search_path=pg_catalog,public')
+      into v_attrs, fp_ok from pg_proc p where p.oid = ('public.' || fp.sig)::regprocedure;
+    if not fp_ok then
+      raise exception '0363: public.% is not declared as 0359 declared it (%; 0359: STRICT false, volatility v, parallel u, LEAKPROOF false, SECURITY DEFINER true, config search_path=pg_catalog, public). A later ALTER FUNCTION changed it; re-emit from that state. Refusing.',
+        fp.sig, v_attrs;
     end if;
     if fp.cls = 'private' and exists (select 1 from pg_proc p, lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
                                         where p.oid = ('public.' || fp.sig)::regprocedure and a.grantee <> p.proowner) then
@@ -165,10 +180,12 @@ grant execute on function public.catering_refund_sweep_begin(integer) to service
 do $$
 declare
   fp record;
+  fp_ok boolean;
   r text;
   v_house text;
   v_exact text;
   v_back text;
+  v_attrs text;
   v_n int;
 begin
   for fp in select * from (values
@@ -193,6 +210,15 @@ begin
                    and replace(p.proconfig[1], ' ', '') = 'search_path=pg_catalog,public'
               from pg_proc p where p.oid = ('public.' || fp.sig)::regprocedure) then
       raise exception '0363: public.% lost its mode, language, return type or search_path', fp.sig;
+    end if;
+    select format('STRICT %s, volatility %s, parallel %s, LEAKPROOF %s, SECURITY DEFINER %s, config %s', p.proisstrict::text, p.provolatile,
+                  p.proparallel, p.proleakproof::text, p.prosecdef::text, coalesce(p.proconfig::text, 'none')),
+           (not p.proisstrict and p.provolatile = 'v' and p.proparallel = 'u' and not p.proleakproof and p.prosecdef
+                     and p.proconfig is not null and array_length(p.proconfig, 1) = 1
+                     and replace(p.proconfig[1], ' ', '') = 'search_path=pg_catalog,public')
+      into v_attrs, fp_ok from pg_proc p where p.oid = ('public.' || fp.sig)::regprocedure;
+    if not fp_ok then
+      raise exception '0363: public.% is not declared as 0359 declared it after the re-emission (%)', fp.sig, v_attrs;
     end if;
     if fp.cls = 'private' and exists (select 1 from pg_proc p, lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
                                         where p.oid = ('public.' || fp.sig)::regprocedure and a.grantee <> p.proowner) then

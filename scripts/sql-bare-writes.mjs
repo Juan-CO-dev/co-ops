@@ -11,17 +11,22 @@
  * through the sweep's RPC this way, 2026-11-29). A statement that must touch every row says `where true`.
  *
  * WHAT IS A STATEMENT. Comments are stripped and every string literal (quoted, E'', dollar-quoted inside the body) is
- * blanked, so a keyword in a comment or in a literal is never a statement. An UPDATE is `update [only] <table> [[as]
- * <alias>] set`, not preceded by `do` (`on conflict ... do update set` is an INSERT); so `for update`, `for no key update`,
- * trigger and policy clauses (`before update`, `for update using`) are never statements. A DELETE is `delete from
- * <table>`. A statement ends at its `;` or at the `)` that closes the CTE holding it; it is BARE when no `where` appears at
- * its own parenthesis depth (a `where` inside a sub-select does not count). Dynamic SQL (`execute '...'`) is a literal
- * and is NOT scanned: `dynamic` lists every body that executes a string, for a person to read.
+ * blanked, and a quoted identifier is one identifier token (its content masked), so a keyword in a comment, a literal
+ * or a quoted name is never a statement. An UPDATE is `update [only] <table> [*] [[as] <alias>] set`, not preceded by
+ * `do` (`on conflict ... do update set` is an INSERT); so `for update`, `for no key update`, trigger and policy clauses
+ * (`before update`, `for update using`) are never statements. A DELETE is `delete from [only] <table>`. Targets may be
+ * schema-qualified and quoted. A statement ends at its `;`, at the `)` that closes the CTE holding it, or, as the query
+ * of `for <target> in ... loop`, at its `loop`; it is BARE when no `where` appears at its own parenthesis depth (a
+ * `where` inside a sub-select or in the loop body does not count). Function AND procedure bodies are read; a body
+ * that is not dollar-quoted is reported as `unparsed` (the guard fails closed). Dynamic SQL (`execute '...'`) is a
+ * literal and is NOT scanned: each definition carries its body md5 and its `execute` count, and the guard pins every
+ * body that executes a string, for a person to read again when it changes.
  *
  * WHICH BODY COUNTS. scanMigrations() replays the files in order: a later CREATE [OR REPLACE] of the same function
  * (name + argument types) replaces the earlier body, a DROP FUNCTION removes it. `live` is what the migrations leave;
  * `all` is every definition in every file (the census of a file reads `all`).
  */
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -58,9 +63,13 @@ export function mask(text, { keepTopLevelDollar = false } = {}) {
       out += `'${blank(text.slice(i + 1, j - 1))}'`.padEnd(j - i, " ");
       i = j;
     } else if (c === '"') {
-      const j = text.indexOf('"', i + 1);
-      const end = j < 0 ? n : j + 1;
-      out += text.slice(i, end);
+      // A quoted identifier is ONE identifier token (fix round 1, JJ3): its content becomes `_` (newlines kept, `""`
+      // escapes included), so a keyword, `;` or parenthesis inside it is never SQL. Offsets are kept: callers that need
+      // the real name read the original text at the same offsets.
+      let j = i + 1;
+      while (j < n) { if (text[j] === '"') { if (text[j + 1] === '"') { j += 2; continue; } break; } j++; }
+      const end = j < n ? j + 1 : n;
+      out += `"${text.slice(i + 1, j < n ? j : n).replace(/[^\n]/g, "_")}${j < n ? '"' : ""}`;
       i = end;
     } else if (c === "$" && !/[\w$]/.test(text[i - 1] ?? "")) {
       const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(i));
@@ -79,22 +88,31 @@ export function mask(text, { keepTopLevelDollar = false } = {}) {
   return out;
 }
 
+// Identifiers in MASKED text: a quoted identifier is `"___"` there (mask), so `"[^"]+"` is one token whatever it held.
 const IDENT = String.raw`(?:"[^"]+"|[a-z_][a-z0-9_$]*)`;
 const QUAL = String.raw`${IDENT}(?:\s*\.\s*${IDENT})?`;
-const UPDATE_RE = new RegExp(String.raw`\bupdate\s+(?:only\s+)?(${QUAL})(?:\s+(?:as\s+)?(?!set\b)${IDENT})?\s+set\b`, "g");
-const DELETE_RE = new RegExp(String.raw`\bdelete\s+from\s+(?:only\s+)?(${QUAL})`, "g");
+// `update [only] <table> [*] [[as] <alias>] set` and `delete from [only] <table> [*]` (PostgreSQL's `*` = and descendants).
+const UPDATE_RE = new RegExp(String.raw`\bupdate\s+(?:only\s+)?(${QUAL})(?:\s*\*)?(?:\s+(?:as\s+)?(?!set\b)${IDENT})?\s+set\b`, "gd");
+const DELETE_RE = new RegExp(String.raw`\bdelete\s+from\s+(?:only\s+)?(${QUAL})`, "gd");
 
-/** The end of the statement starting at `from` in the masked, lower-cased body, and whether it has its own WHERE. */
-function statementAt(body, from) {
+/** A name read from the ORIGINAL text: whitespace dropped, unquoted parts lower-cased, quoted parts verbatim. */
+const normName = (s) => s.replace(/"(?:[^"]|"")*"|[^"]+/g, (p) => (p.startsWith('"') ? p : p.replace(/\s+/g, "").toLowerCase()));
+
+/** The end of the statement starting at `from` in the masked, lower-cased body, and whether it has its own WHERE.
+ *  `loopEnds`: the statement is the query of a `for <target> in <dml> loop` (JJ3), so it ends at the `loop` keyword at
+ *  its own depth; a WHERE in the loop body is another statement's. */
+function statementAt(body, from, { loopEnds = false } = {}) {
   let depth = 0;
   let where = false;
   let i = from;
+  const word = (w) => body.startsWith(w, i) && !/[a-z0-9_$]/.test(body[i - 1] ?? "") && !/[a-z0-9_$]/.test(body[i + w.length] ?? "");
   for (; i < body.length; i++) {
     const c = body[i];
     if (c === "(") depth++;
     else if (c === ")") { if (depth === 0) break; depth--; }
     else if (c === ";" && depth === 0) break;
-    else if (depth === 0 && c === "w" && /^where\b/.test(body.slice(i, i + 6)) && !/[a-z0-9_$]/.test(body[i - 1] ?? "")) where = true;
+    else if (depth === 0 && loopEnds && c === "l" && word("loop")) break;
+    else if (depth === 0 && c === "w" && word("where")) where = true;
   }
   return { end: i, where };
 }
@@ -108,8 +126,11 @@ export function writesOf(body) {
     for (let x; (x = re.exec(m)); ) {
       const before = m.slice(0, x.index).trimEnd();
       if (re === UPDATE_RE && /\bdo$/.test(before)) continue; // on conflict ... do update set: an INSERT
-      const st = statementAt(m, x.index);
-      out.push({ kind: re === UPDATE_RE ? "update" : "delete", table: x[1].replace(/\s+/g, ""), where: st.where, offset: x.index,
+      // `for <target> in update ... loop` / `for <target> in delete ... loop` (a record, a row or a target list).
+      const loopEnds = /\bfor\s+[a-z_][a-z0-9_$]*(?:\s*,\s*[a-z_][a-z0-9_$]*)*\s+in$/.test(before);
+      const st = statementAt(m, x.index, { loopEnds });
+      const [ts, te] = x.indices[1];
+      out.push({ kind: re === UPDATE_RE ? "update" : "delete", table: normName(body.slice(ts, te)), where: st.where, offset: x.index,
         text: body.slice(x.index, st.end).replace(/\s+/g, " ").trim().slice(0, 160) });
     }
   }
@@ -146,14 +167,25 @@ export function argTypes(list) {
 
 const lineAt = (text, offset) => text.slice(0, offset).split("\n").length;
 
-/** Every function definition (and drop) of one migration text, in file order. */
+/** `execute <string>` statements of a body (dynamic SQL); `execute function` / `execute procedure` / `execute on` are not. */
+const EXECUTE_RE = /\bexecute\s+(?!function\b|procedure\b|on\b)/gi;
+const md5 = (s) => createHash("md5").update(s, "utf8").digest("hex");
+
+/** Every function / procedure definition (and drop) of one migration text, in file order.
+ *  The body is the dollar-quoted literal that follows the header's `AS`, found in a TOKEN view of the text (comments,
+ *  quoted strings and quoted identifiers masked, dollar literals kept; fix round 1, JJ4), so a comment or a string can
+ *  neither hide a body nor stand in for one. A body that is not dollar-quoted (`as '...'`, `begin atomic`, `return`)
+ *  is NOT read: the definition carries `unparsed` (the reason) and `bare()` reports it, so the guard fails closed by
+ *  name (JJ3). Every definition carries `bodyMd5` and `executes` (the dynamic-SQL pin, JJ5). */
 export function definitionsOf(text, file = "?") {
   const top = mask(text).toLowerCase(); // literals and dollar bodies blanked: only top-level SQL is visible
+  const tok = mask(text, { keepTopLevelDollar: true }); // the same offsets, dollar literals intact
   const out = [];
-  const re = /\b(create(?:\s+or\s+replace)?\s+function|drop\s+function(?:\s+if\s+exists)?)\s+((?:"?[a-z_][a-z0-9_]*"?\s*\.\s*)?"?[a-z_][a-z0-9_]*"?)\s*(\()?/g;
+  const re = /\b(create(?:\s+or\s+replace)?\s+(?:function|procedure)|drop\s+(?:function|procedure)(?:\s+if\s+exists)?)\s+((?:"?[a-z_][a-z0-9_]*"?\s*\.\s*)?"?[a-z_][a-z0-9_]*"?)\s*(\()?/gd;
   for (let x; (x = re.exec(top)); ) {
     const isDrop = x[1].startsWith("drop");
-    const qname = x[2].replace(/[\s"]/g, "");
+    const [ns, ne] = x.indices[2];
+    const qname = normName(text.slice(ns, ne)).replace(/"/g, "");
     const name = qname.includes(".") ? qname : `public.${qname}`;
     let args = null;
     let after = x.index + x[0].length;
@@ -164,24 +196,34 @@ export function definitionsOf(text, file = "?") {
       args = argTypes(text.slice(after, j - 1));
       after = j;
     }
-    if (isDrop) { out.push({ op: "drop", name, args, file, line: lineAt(text, x.index) }); continue; }
-    // the body: the first dollar-quoted literal after the header (the header's own text never holds one)
-    const open = /\$([A-Za-z_][A-Za-z0-9_]*)?\$/g;
+    const line = lineAt(text, x.index);
+    if (isDrop) { out.push({ op: "drop", name, args, file, line }); continue; }
+    const unparsed = (why) => {
+      out.push({ op: "create", name, args, file, line, trigger: false, definer: false, writes: [], dynamic: false, bodyMd5: null, executes: 0, unparsed: why });
+      re.lastIndex = after;
+    };
+    // The body opener: the first dollar tag in the token view that is not inside a word, after the header.
+    const open = /(?<![\w$])\$([A-Za-z_][A-Za-z0-9_]*)?\$/g;
     open.lastIndex = after;
-    const o = open.exec(text);
-    if (!o) throw new Error(`${file}:${lineAt(text, x.index)}: ${name}: no dollar-quoted body`);
+    const o = open.exec(tok);
+    const headerTok = tok.slice(after, o ? o.index : tok.length).toLowerCase();
+    const stop = headerTok.indexOf(";");
+    const headerToEnd = stop < 0 ? headerTok : headerTok.slice(0, stop);
+    if (/\bas\s*e?'/.test(headerToEnd)) { unparsed("its body is a quoted string, not dollar-quoted"); continue; }
+    if (/\bbegin\s+atomic\b|\breturn\b/.test(headerToEnd)) { unparsed("its body is a SQL-standard body (BEGIN ATOMIC / RETURN), not dollar-quoted"); continue; }
+    if (!o || stop >= 0) { unparsed("no dollar-quoted body follows its header"); continue; }
+    if (!/\bas\s*$/.test(headerTok)) { unparsed("the first dollar-quoted literal after its header does not follow AS"); continue; }
     const close = text.indexOf(o[0], o.index + o[0].length);
-    if (close < 0) throw new Error(`${file}:${lineAt(text, x.index)}: ${name}: unterminated body`);
+    if (close < 0) { unparsed("its dollar-quoted body is not terminated"); continue; }
     const header = top.slice(x.index, o.index);
-    if (/;/.test(header)) throw new Error(`${file}:${lineAt(text, x.index)}: ${name}: the header ends before a dollar-quoted body`);
     const bodyStart = o.index + o[0].length;
     const body = text.slice(bodyStart, close);
     const tail = top.slice(close + o[0].length, close + o[0].length + 400);
     const trigger = /\breturns\s+trigger\b/.test(header);
     const definer = /\bsecurity\s+definer\b/.test(header) || /^[^;]*\bsecurity\s+definer\b/.test(tail);
     const writes = writesOf(body).map((w) => ({ ...w, line: lineAt(text, bodyStart + w.offset) }));
-    const dynamic = /\bexecute\s+(?!function\b|procedure\b)/i.test(mask(body).replace(/\bexecute\s+on\b/gi, ""));
-    out.push({ op: "create", name, args, file, line: lineAt(text, x.index), trigger, definer, writes, dynamic });
+    const executes = (mask(body).match(EXECUTE_RE) ?? []).length;
+    out.push({ op: "create", name, args, file, line, trigger, definer, writes, dynamic: executes > 0, bodyMd5: md5(body), executes });
     re.lastIndex = close + o[0].length;
   }
   return out;
@@ -205,8 +247,14 @@ export function scanMigrations(files) {
   return { live, all };
 }
 
-export const bare = (defs) => defs.flatMap((d) => d.writes.filter((w) => !w.where).map((w) => ({ fn: `${d.name}(${d.args ?? ""})`, file: d.file,
-  line: w.line, kind: w.kind, table: w.table, trigger: d.trigger, definer: d.definer, text: w.text })));
+/** Every bare write of the given definitions, AND every definition whose body could not be read (kind `unparsed`):
+ *  the guard fails closed on a body it cannot scan (JJ3). */
+export const bare = (defs) => defs.flatMap((d) => [
+  ...(d.unparsed ? [{ fn: `${d.name}(${d.args ?? ""})`, file: d.file, line: d.line, kind: "unparsed", table: "", trigger: d.trigger, definer: d.definer,
+    text: `the guard cannot read this body: ${d.unparsed}. Write it with a dollar-quoted body (as $$ ... $$).` }] : []),
+  ...d.writes.filter((w) => !w.where).map((w) => ({ fn: `${d.name}(${d.args ?? ""})`, file: d.file,
+    line: w.line, kind: w.kind, table: w.table, trigger: d.trigger, definer: d.definer, text: w.text })),
+]);
 
 export function migrationFiles(dir = new URL("../supabase/migrations/", import.meta.url)) {
   return readdirSync(dir).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort()

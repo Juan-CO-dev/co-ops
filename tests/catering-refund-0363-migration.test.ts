@@ -208,6 +208,30 @@ describe("PGlite: the REAL 0357 -> 0358 -> 0359 -> 0363", () => {
     await d6.close();
   }, 180_000);
 
+  it("JJ2: refuses a declared attribute that is not 0359's (F17 STRICT, F13 STABLE, F13 PARALLEL SAFE, F17 config) and leaves it in place", async () => {
+    for (const [alter, sig, attr] of [
+      ["alter function public.catering_refund_observe_set(boolean) strict", "catering_refund_observe_set(boolean)", /STRICT true/],
+      ["alter function public.catering_refund_sweep_begin(integer) stable", "catering_refund_sweep_begin(integer)", /volatility s/],
+      ["alter function public.catering_refund_sweep_begin(integer) parallel safe", "catering_refund_sweep_begin(integer)", /parallel s/],
+      ["alter function public.catering_refund_observe_set(boolean) set statement_timeout = '5s'", "catering_refund_observe_set(boolean)", /config/],
+    ] as const) {
+      const db = await lib.base({ upTo: "0359" });
+      await db.exec(alter);
+      const msg = await refused(db, lib.M0363);
+      const esc = sig.replace(/[()]/g, "\\$&");
+      // The search_path / mode check names a config drift first; every other drift is named by the attribute check.
+      expect(msg, alter).toMatch(new RegExp(`0363: public\\.${esc} (is not declared as 0359 declared it|is not 0359's SECURITY DEFINER)`));
+      if (!/set statement_timeout/.test(alter)) expect(msg, alter).toMatch(attr);
+      // Refused: the attribute 0359's body would otherwise lose is still there, and the body is still 0359's.
+      const a = await lib.one(db, "select proisstrict as s, provolatile as v, proparallel as p, proconfig::text as c from pg_proc where oid = $1::regprocedure", [`public.${sig}`]);
+      if (/strict$/.test(alter)) expect(a.s).toBe(true);
+      if (/stable$/.test(alter)) expect(a.v).toBe("s");
+      if (/parallel safe$/.test(alter)) expect(a.p).toBe("s");
+      expect(await prosrc(db, sig)).toBe(def(m0359, "create function", sig.split("(")[0]!)[1]);
+      await db.close();
+    }
+  }, 300_000);
+
   it("behaves as 0359: the turn-on stamps every state row; a resumed claim stamps every state row; busy; not recorded; sweep_end", async () => {
     const db = await lib.base({ upTo: "0363" });
     const w = await kit.world(db);
