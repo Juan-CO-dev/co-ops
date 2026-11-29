@@ -65,6 +65,12 @@ function dailyRaw(over: Partial<DailyRaw> = {}): DailyRaw {
     ...over,
   };
 }
+/** Every one of the 40 sale checks has no tax amount (0247 `tax_missing` = the sale checks with a null tax). */
+function allTaxUnknownRaw(): DailyRaw {
+  const raw = dailyRaw();
+  raw.classes[0] = { ...raw.classes[0]!, tax_cents: 0, tax_missing: 40 };
+  return raw;
+}
 const channelRaw: BreakdownRaw[] = [
   { key: "dine_in|", channel: "dine_in", provider: null, sale_class: "sale", checks: 20, cents: 289000, amount_missing: 0 },
   { key: "takeout|", channel: "takeout", provider: null, sale_class: "sale", checks: 10, cents: 150000, amount_missing: 0 },
@@ -122,6 +128,8 @@ describe("a recipient the Sales page refuses gets the Sales section and the emai
     ["a partial day", detail({ totals: ok(salesDetailTotals(dailyRaw({ captured_days: [] }), D)) })],
     ["failed reads", detail({ totals: failed(), channels: failed(), hours: failed(), servers: failed() })],
     ["missing amounts", detail({ totals: ok(salesDetailTotals(dailyRaw({ tips: [{ business_date: D, tip_cents: 100, tip_missing: 2 }] }), D)), servers: failed() })],
+    // P3 sweep 1 (item B): the all-unknown tax wording is a gated line's text, so a refused recipient never sees it.
+    ["every tax amount unknown", detail({ totals: ok(salesDetailTotals(allTaxUnknownRaw(), D)) })],
   ];
   for (const [who, viewer] of refused) {
     for (const [what, d] of variants) {
@@ -155,12 +163,13 @@ describe("a recipient the Sales page admits sees the new lines", () => {
       const s = sectionFor(facts(A, "Shop A", detail()), env(viewer))!;
       // S5: platform dollars sit before the top items (plan §9.2), so they print under the cap on a healthy day.
       // Digest round 3 polish: the busiest hours right after them (the mock's order), so they print too; the
-      // ungated pulse lines keep their order (top items, then the channel mix, which now folds first).
+      // ungated pulse lines keep their order (top items, then the channel mix). P3 sweep 1 (item A): the sales cap is
+      // 7, so the channel mix prints on a healthy day and catering vs walk-in folds first.
       expect(s.lines.map((l) => l.label)).toEqual([
-        "Sales report", "Tips, tax, service charges", "ezCater and total", "Delivery platforms", "Busiest hours", "Top items (units)", "and 6 more",
+        "Sales report", "Tips, tax, service charges", "ezCater and total", "Delivery platforms", "Busiest hours", "Top items (units)", "Channel mix", "and 5 more",
       ]);
       // S8: a comma-free label keeps the overflow list readable.
-      expect(s.lines.at(-1)!.text).toBe("Channel mix, Catering vs walk-in, Discounts, Voids, Voids · refunds · exclusions +1");
+      expect(s.lines.at(-1)!.text).toBe("Catering vs walk-in, Discounts, Voids, Voids · refunds · exclusions, Top servers");
       expect(s.status).toMatchObject({ tone: "ok", issues: 0, unknowns: 0 });
       for (const l of s.lines.slice(0, 3)) expect(l.needs).toBe("sales_detail");
     }
@@ -260,6 +269,26 @@ describe("partial coverage, missing amounts and failed reads are said, never $0"
     const lines = gated(detail({ totals: ok(salesDetailTotals(raw, D)) }));
     expect(lines.find((l) => l.label === "Tips, tax, service charges")).toMatchObject({ unknown: true, text: "tips $612.00 + 1 amount not recorded · tax $642.00 · service charges $0.00" });
     expect(lines.find((l) => l.label === "ezCater and total")).toMatchObject({ unknown: true, text: "ezCater $940.00 (2 orders) · sales before refunds $6,940.00 · + 2 amounts not recorded" });
+  });
+
+  // P3 sweep 1 (item B, CC ruling Z1: tax only). Tips are unchanged: their missing count is per payment.
+  const tipsTax = (raw: DailyRaw, language: "en" | "es" = "en") =>
+    salesDetailLines({ t: translator(language), language, baseUrl: BASE, locationId: A, day: D, viewer: GM_A }, v2Fixture({ salesDetail: detail({ totals: ok(salesDetailTotals(raw, D)) }) }))[1]!;
+
+  it("P3 sweep 1 (item B): EVERY sale check's tax unknown reads 'amount unknown (N checks)', never '$0.00 + N'", () => {
+    const en = tipsTax(allTaxUnknownRaw());
+    expect(en).toMatchObject({ label: "Tips, tax, service charges", unknown: true, text: "tips $612.00 · tax amount unknown (40 checks) · service charges $0.00" });
+    const es = tipsTax(allTaxUnknownRaw(), "es");
+    expect(es.label).toBe("Propinas, impuesto, cargos de servicio");
+    expect(es.text).toContain(" · impuesto monto desconocido (40 cuentas) · ");
+    for (const t of [en.text, es.text]) expect(t).not.toMatch(/(tax|impuesto) \$0\.00/);
+  });
+
+  it("P3 sweep 1 (item B): a PARTLY unknown tax keeps its known $ and the count, byte for byte; tips are as they were", () => {
+    const raw = dailyRaw({ tips: [{ business_date: D, tip_cents: 0, tip_missing: 3 }] });
+    raw.classes[0] = { ...raw.classes[0]!, tax_missing: 1 };
+    expect(tipsTax(raw).text).toBe("tips $0.00 + 3 amounts not recorded · tax $642.00 + 1 amount not recorded · service charges $0.00");
+    expect(tipsTax(raw, "es").text).toContain(" · impuesto $642.00 + 1 monto sin registrar · ");
   });
 
   it("a failed totals read: one 'could not load' line; a failed breakdown: that line only", () => {
@@ -780,7 +809,9 @@ describe("digest round 3 polish: busiest hours print; an all-unknown hour or ser
     expect(lineOf(hoursOf(hourRows(12)), "Horas con más ventas", "es")!.text).toMatch(/ \+9$/);
   });
 
-  it("the cap rule is unchanged (F3: only issues are exempt): with six higher-priority unknown lines a routine hours line can still fold", () => {
+  // P3 sweep 1 (item A): the sales cap is 7, so the fixture's SEVEN unknown lines (the tips · tax line, the ladder's
+  // unallocated refund, ezCater, DoorDash in the platforms and the channel mix, servers) fill it and the hours fold.
+  it("the cap rule is unchanged (F3: only issues are exempt): with seven higher-priority unknown lines a routine hours line can still fold", () => {
     const raw = dailyRaw({
       tips: [{ business_date: D, tip_cents: 61200, tip_missing: 1 }],
       refunds: [{ business_date: D, count: 0, refund_cents: 0, refund_tip_cents: 0, sales_refund_cents: null, sales_refund_missing: 1 }],
@@ -790,8 +821,9 @@ describe("digest round 3 polish: busiest hours print; an all-unknown hour or ser
     const d = detail({ totals: ok(salesDetailTotals(raw, D)), channels: ok(mergeBreakdown("channel", [channels])), servers: failed() });
     const s = sectionFor(facts(A, "Shop A", d), env(GM_A))!;
     expect(lineOf(d, "Busiest hours")!.unknown).toBeUndefined(); // routine: every hour has its amount
-    expect(s.status!.unknowns).toBeGreaterThanOrEqual(6);
-    expect(s.lines.filter((l) => l.unknown)).toHaveLength(6); // the cap's six slots go to the unknown lines first
+    expect(s.status!.unknowns).toBeGreaterThanOrEqual(7);
+    expect(s.lines.filter((l) => l.unknown)).toHaveLength(7); // the cap's seven slots go to the unknown lines first
+    expect(s.lines).toHaveLength(8); // seven, then ONE "and N more"
     expect(s.lines.some((l) => l.label === "Busiest hours")).toBe(false);
     expect(s.lines.at(-1)!.text).toContain("Busiest hours");
   });

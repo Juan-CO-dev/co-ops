@@ -182,7 +182,8 @@ describe("P2 (Astra): the outlook shows the prep LOAD — quantities, units, dem
 
   it("three prep dates × 3 items: 5 items across the first two dates (date order), then ONE '+4 more'; the third date is not named", () => {
     const text = todayLine(threeDates(3));
-    expect(text).toContain("prep for Wed, Oct 7: 1 ea 07-0, 1 ea 07-1, 1 ea 07-2 · prep for Thu, Oct 8: 1 ea 08-0, 1 ea 08-1, +4 more");
+    // P3 sweep 1 (item C): a multi-date order sets the "+N" apart with " · ", so it never reads as the last date's.
+    expect(text).toContain("prep for Wed, Oct 7: 1 ea 07-0, 1 ea 07-1, 1 ea 07-2 · prep for Thu, Oct 8: 1 ea 08-0, 1 ea 08-1 · +4 more");
     expect(text).not.toContain("08-2");
     expect(text).not.toContain("Oct 9");
     expect(text.match(/ ea /g)).toHaveLength(5);
@@ -200,6 +201,24 @@ describe("P2 (Astra): the outlook shows the prep LOAD — quantities, units, dem
     const text = todayLine(five);
     expect(text.match(/ ea /g)).toHaveLength(5);
     expect(text).not.toContain("more");
-    expect(todayLine(threeDates(3), "es")).toMatch(/, \+4 más$/);
+    expect(todayLine(threeDates(3), "es")).toMatch(/ · \+4 más$/);
+  });
+
+  it("P3 sweep 1 (item C): a multi-date order whose FIRST date fills the budget still sets the '+N' apart; the second date is not named", () => {
+    const prep = [
+      ...Array.from({ length: 8 }, (_, i) => ({ needDate: TODAY, name: `07-${i}`, nameEs: null, qty: 1, unit: "ea", portion: null })),
+      { needDate: TOMORROW, name: "08-0", nameEs: null, qty: 1, unit: "ea", portion: null },
+    ];
+    const text = todayLine(prep);
+    expect(text).toMatch(/prep for Wed, Oct 7: 1 ea 07-0, 1 ea 07-1, 1 ea 07-2, 1 ea 07-3, 1 ea 07-4 · \+4 more$/);
+    expect(text).not.toContain("Oct 8");
+    expect(text).not.toContain(", +4 more");
+    expect(todayLine(prep, "es")).toMatch(/ · \+4 más$/);
+  });
+
+  it("P3 sweep 1 (item C): a single-date order keeps ', +N more' byte for byte", () => {
+    const prep = Array.from({ length: 7 }, (_, i) => ({ needDate: TODAY, name: `07-${i}`, nameEs: null, qty: 1, unit: "ea", portion: null }));
+    expect(todayLine(prep)).toMatch(/: 1 ea 07-0, 1 ea 07-1, 1 ea 07-2, 1 ea 07-3, 1 ea 07-4, \+2 more$/);
+    expect(todayLine(prep, "es")).toMatch(/, \+2 más$/);
   });
 });

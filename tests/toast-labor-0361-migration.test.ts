@@ -102,7 +102,11 @@ describe("the link lock the function takes is 0233's own key (fix round, review 
   it("0361 takes it SHARED, 0233's statement trigger takes the same key shared, link / unlink take it exclusive", () => {
     // Compared with whitespace removed OUTSIDE quoted literals only: the key expression, not its spelling on the page.
     // A literal's own characters are kept (`'toast- link'` is another key and must not read as `'toast-link'`).
-    const tight = (s: string) => s.replace(/--[^\n]*/g, "").split(/('(?:[^']|'')*')/).map((part, i) => (i % 2 === 1 ? part : part.replace(/\s+/g, ""))).join("");
+    // ONE left-to-right scan (P3 sweep 1, item D): whichever starts first wins — a quoted literal ('' escapes kept),
+    // kept verbatim; a `--` comment or whitespace OUTSIDE a literal, dropped. So a `--` inside a literal is text, and
+    // an apostrophe inside a comment is comment. Scope: plain '…' literals and `--` comments, which is all these two
+    // files lock with (the locks sit inside $fn$ bodies, scanned like any other text); no E'' or nested $$ handling.
+    const tight = (s: string) => s.replace(/('(?:[^']|'')*')|--[^\n]*|\s+/g, (_m, lit: string | undefined) => lit ?? "");
     const KEY = "(hashtextextended('toast-link',0))";
     const m0233 = tight(readFileSync("supabase/migrations/0233_whos_here.sql", "utf8"));
     const m0361 = tight(sql);
@@ -116,6 +120,17 @@ describe("the link lock the function takes is 0233's own key (fix round, review 
     // The pin can fail: a space INSIDE the literal is another key.
     expect(tight("perform pg_advisory_xact_lock_shared(hashtextextended('toast- link', 0));")).not.toContain(KEY);
     expect(tight("perform pg_advisory_xact_lock_shared( hashtextextended( 'toast-link' ,\n 0 ) );")).toContain(KEY);
+    // Control (P3 sweep 1, item D): a ` -- ` inside an unrelated literal (here the pre-flight message) is literal
+    // text, never a comment that swallows its closing quote and flips every later literal inside out.
+    const preflight = "'0361: already applied'";
+    expect(sql).toContain(preflight);
+    const withDashes = tight(sql.replace(preflight, "'0361: already applied -- refusing'"));
+    expect(withDashes).toContain("raiseexception'0361: already applied -- refusing';");
+    expect(withDashes).toContain(`performpg_advisory_xact_lock_shared${KEY};`);
+    expect(withDashes.split(`pg_advisory_xact_lock_shared${KEY}`).length - 1).toBe(1);
+    expect(withDashes).not.toContain(`pg_advisory_xact_lock${KEY}`);
+    // A comment's apostrophe never opens a literal.
+    expect(tight("-- it's a note\nperform pg_advisory_xact_lock_shared(hashtextextended('toast-link', 0));")).toContain(`performpg_advisory_xact_lock_shared${KEY};`);
   });
 });
 

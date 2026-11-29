@@ -31,7 +31,7 @@ import { cutoffMinutes } from "@/lib/vendor-rhythm-shared";
 import type { DigestLine, DigestSection, DigestTone } from "@/lib/report-digests-compose";
 import { digestLink, sectionLink, type DigestTarget, type LinkViewer } from "@/lib/report-digests-links";
 import { digestCan, type DigestAccess, type DigestCapability } from "@/lib/report-digests-access-shared";
-import { capItems, finishSection, finishSections, LINE_ITEMS_MAX, SECTION_CAP_WIDE, type SectionDraft } from "@/lib/report-digests-layout-shared";
+import { capItems, finishSection, finishSections, LINE_ITEMS_MAX, SECTION_CAP_SALES, SECTION_CAP_WIDE, type SectionDraft } from "@/lib/report-digests-layout-shared";
 import { scheduleDays, scheduledVsWorkedLine, scheduleNotAvailableLine, staffScheduledLine } from "@/lib/report-digests-staffing-compose";
 import type { LaborMoneyStore } from "@/lib/report-digests-labor-shared";
 import { laborMoneyLines, laborNotConnectedLine } from "@/lib/report-digests-labor-compose";
@@ -259,7 +259,8 @@ export function inventoryLines(c: Ctx, v: ShopV2Facts, pendingItems: number): Di
  * first): the ladder, tips / tax / service, ezCater and total, DELIVERY PLATFORMS, BUSIEST HOURS, then top items and
  * the channel mix, then catering vs walk-in, then discounts and voids, then the adjustments and servers.
  * Platform dollars and the busiest hours sit before the top items (plan §9.2, CC ruling S5; digest round 3 polish),
- * so on a healthy day they print under the cap and the later lines (the channel mix first) fold into "and N more".
+ * so on a healthy day they print under the cap (7: the channel mix prints too) and the later lines (catering vs
+ * walk-in first) fold into "and N more".
  */
 export function salesDetailLines(c: Ctx, v: ShopV2Facts): DigestLine[] {
   const report = salesReportLines(c, v);
@@ -373,13 +374,17 @@ function salesReportLines(c: Ctx, v: ShopV2Facts): { head: DigestLine[]; mid: Di
 
   // 2. Tips · tax · service charges (one line). An unknown tip or tax amount is counted; service charges are the
   // exact component, null when any check's accounting is missing: then the inline unknown wording, mid-sentence.
+  // Tax with EVERY sale check's amount unknown is "amount unknown (N checks)", never "$0.00 + N" (P3 sweep 1, item B;
+  // `taxMissing` counts the same sale checks as `checks`). Tips stay as they are: their missing count is per PAYMENT
+  // and no payment count exists, so "every tip unknown" cannot be decided (CC ruling Z1).
   const sc = tot.serviceChargesCents;
   out.head.push(gated({
     label: c.t("digest.v2.sales.tips_tax_label"), tone: "info", href: summaryHref,
     ...(tot.tipMissing + tot.taxMissing > 0 || sc === null ? { unknown: true } : {}),
     text: c.t("digest.v2.sales.tips_tax", {
       tips: join([money(c, tot.tipCents), missing(tot.tipMissing)], " "),
-      tax: join([money(c, tot.taxCents), missing(tot.taxMissing)], " "),
+      tax: amountAllUnknown({ checks: tot.checks, amountMissing: tot.taxMissing }) ? amountUnknown(checks(tot.taxMissing))
+        : join([money(c, tot.taxCents), missing(tot.taxMissing)], " "),
       service: sc === null ? c.t("digest.v2.sales.amount_unknown_bare") : money(c, sc),
     }),
   }));
@@ -761,7 +766,7 @@ export function v2SectionLinks(c: Ctx): Record<"headline" | "ordering" | "receiv
 /**
  * The shop's v2 sections, each FINISHED for this recipient (lib/report-digests-layout-shared.ts: cut →
  * count → cap) against this shop and day. `access` = the recipient's data gates; absent or null = no
- * gated line (fail closed). Sales and labor carry the wide cap.
+ * gated line (fail closed). Labor carries the wide cap (6); sales its own (7).
  */
 export function composeV2Sections(args: { shopName: string; locationId: string; day: string; v: ShopV2Facts; extras: V2Extras; prefix: boolean }, language: Language, baseUrl: string, viewer?: LinkViewer | null, access?: DigestAccess | null,
   laborMoney?: LaborMoneyStore | null): DigestSection[] {
@@ -776,7 +781,7 @@ export function composeV2Sections(args: { shopName: string; locationId: string; 
     { title: title("digest.v2.section.receiving"), lines: receivingLines(c, args.v), ...href.receiving },
     { title: title("digest.v2.section.inventory"), lines: inventoryLines(c, args.v, args.extras.pendingItems), ...href.inventory },
     { title: title("digest.v2.section.operations"), lines: args.extras.operations, ...href.operations },
-    { title: title("digest.v2.section.sales"), lines: salesDetailLines(c, args.v), ...href.sales, cap: SECTION_CAP_WIDE },
+    { title: title("digest.v2.section.sales"), lines: salesDetailLines(c, args.v), ...href.sales, cap: SECTION_CAP_SALES },
     // Drafted when Toast labor exists OR day D's schedule loaded (S5) OR this is a labor-money run (PR 4: the money
     // lines then exist). finishSection decides presence from the ALLOWED lines, so a recipient refused
     // `published_staffing` and every labor-money capability gets this section exactly as before: absent when it was absent.
