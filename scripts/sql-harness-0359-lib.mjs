@@ -3,9 +3,13 @@
  * check: the REAL DDL of every migration 0359 depends on, then the REAL 0357 -> 0358 -> 0359. SYNTHETIC ROWS ONLY.
  * Nothing here touches a real database.
  *
- *   base({ upTo })           upTo = "base" | "0357" | "0358" | "0359" (default "0359")
+ *   base({ upTo })           upTo = "base" | "0357" | "0358" | "0359" | "0363" (default "0359")
  *   withPartsReady(db)       the ISOLATED TEST FIXTURE for the B2 / B3 gate: the fixture owner creates the two
  *                            readiness functions the later migrations will create.
+ *
+ * STAGE 0363 (hotfix 0363): with REFUND_HARNESS_STAGE=0363 in the environment, `base()` (upTo "0359", the default) is
+ * 0359 PLUS the REAL 0363 (F13 / F17 re-emitted with `where true`), so every 0359 proof re-runs on the bodies prod will
+ * carry:   REFUND_HARNESS_STAGE=0363 node scripts/sql-harness-0359.mjs
  */
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
@@ -14,6 +18,9 @@ export const read = (n) => readFileSync(new URL(`../supabase/migrations/${n}`, i
 export const M0357 = read("0357_catering_refund_requests.sql");
 export const M0358 = read("0358_catering_refund_roles.sql");
 export const M0359 = read("0359_catering_refund_mirror.sql");
+export const M0363 = read("0363_catering_refund_sweep_safeupdate.sql");
+/** "0363" when REFUND_HARNESS_STAGE=0363 (read at call time), else "0359". */
+export const harnessStage = () => (process.env.REFUND_HARNESS_STAGE === "0363" ? "0363" : "0359");
 
 function must(match, what) {
   if (!match) throw new Error(`harness: could not extract ${what}`);
@@ -93,6 +100,7 @@ export async function base({ upTo = "0359" } = {}) {
   await db.exec(M0358);
   if (upTo === "0358") return db;
   await db.exec(M0359);
+  if (upTo === "0363" || (upTo === "0359" && harnessStage() === "0363")) await db.exec(M0363);
   return db;
 }
 
