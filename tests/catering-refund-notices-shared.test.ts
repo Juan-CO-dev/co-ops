@@ -21,6 +21,7 @@ import {
   refundNoticeStatusClass,
   refundNoticeStatusWord,
   refundNoticeTells,
+  REFUND_NOTICE_REASON_GROUPS,
   refundReplyTo,
   refundSettleOutcome,
   refundStaffDelivery,
@@ -63,6 +64,12 @@ describe("refundNoticeDelivery: the customer allowlists on the exact address [B2
     ["listed, but not on the portal allowlist", { allowlist: PAT, portalAllowlist: "x@example.test", email: PAT }, "portal_allowlist"],
     ["no address (null), even with *", { allowlist: "*", portalAllowlist: "*", email: null }, "allowlist_closed"],
     ["no address (empty), even with *", { allowlist: "*", portalAllowlist: "*", email: "" }, "allowlist_closed"],
+    // [FX-8] EVERY entry is validated: a malformed one closes the gate even beside a valid matching entry
+    ["[FX-8] a matching address next to a MALFORMED entry", { allowlist: "pat@example.test, not-an-address", portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["[FX-8] a matching address next to a bare word", { allowlist: "pat@example.test,everyone", portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["[FX-8] an entry with a space inside", { allowlist: "pat@example.test, x y@example.test", portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["[FX-8] empty pieces between commas are ignored (still a valid list)", { allowlist: "pat@example.test,, ", portalAllowlist: "*", email: PAT }, "open"],
+    ["[FX-8] * beside an address is a valid list", { allowlist: "*, x@example.test", portalAllowlist: "*", email: "x@example.test" }, "open"],
   ];
   it.each(cases)("[B2-1] [B2-10] %s", (_name, input, expected) => {
     expect(refundNoticeDelivery(input)).toBe(expected);
@@ -157,6 +164,7 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
     }
     // a few rows of 2.3b pinned by value
     expect(refundNoticeTells("suppressed", "no_address")).toBe(true);
+    expect(refundNoticeTells("suppressed", "currency_unsupported")).toBe(true); // [FX-3] staff tell the customer
     expect(refundNoticeTells("suppressed", "email_off")).toBe(false);
     expect(refundNoticeTells("suppressed", "recipient_unauthorized")).toBe(false);
     expect(refundNoticeTells("withheld", "refund_failed")).toBe(false);
@@ -208,8 +216,10 @@ describe("refundNoticeReasonGroup: a group for every terminal, each with en AND 
       no_payer: "who", payer_mismatch: "who", shop_mismatch: "who", no_live_revision: "who", no_address: "who", customer_inactive: "who",
       recipient_changed: "changed", refund_changed: "changed", payment_ineligible: "changed",
       recipient_unauthorized: "unauthorized",
+      currency_unsupported: "currency", // [FX-3]
     },
     withheld: { refund_failed: "refund_failed", refund_canceled: "refund_canceled" },
+    obsolete: { duplicate_destination: "duplicate" }, // [FX-2]
     timeout: { evaluation_timeout: "checked_in_time", held_too_long: "checked_in_time" },
     delivery_unknown: { cutoff_reached: "maybe_sent", withdrawn_after_attempt: "maybe_sent", provider_context_changed: "maybe_sent",
       envelope_changed: "maybe_sent", key_conflict: "maybe_sent" },
@@ -231,14 +241,15 @@ describe("refundNoticeReasonGroup: a group for every terminal, each with en AND 
   it("[B2-18] every group of every terminal has en and es keys catering.refunds.notice.reason.<group>", () => {
     const groups = new Set<string>();
     for (const state of REFUND_NOTICE_TERMINAL) {
-      const reasons = (REFUND_NOTICE_REASONS as Record<string, readonly string[]>)[state] ?? [null];
+      // obsolete carries no reason, or FX-2's duplicate_destination
+      const reasons = [...((REFUND_NOTICE_REASONS as Record<string, readonly string[]>)[state] ?? [null]), ...(state === "obsolete" ? [null] : [])];
       for (const r of reasons) {
         const g = refundNoticeReasonGroup(state, r);
         expect([state, r, g === null]).toEqual([state, r, false]);
         groups.add(g!);
       }
     }
-    expect(groups.size).toBe(13);
+    expect([...groups].sort()).toEqual([...REFUND_NOTICE_REASON_GROUPS].sort()); // [FX-2] [FX-3]: 15 groups, the closed list
     for (const g of groups) {
       const key = `catering.refunds.notice.reason.${g}`;
       expect([key, typeof EN[key], typeof ES[key]]).toEqual([key, "string", "string"]);

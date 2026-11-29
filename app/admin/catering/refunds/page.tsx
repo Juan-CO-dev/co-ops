@@ -207,7 +207,9 @@ function NoticesView({ n, lang }: { n: RefundNoticeInventory; lang: Language }) 
     ["admin.cateringRefunds.notices.released", String(n.requestsReleased)],
     ["admin.cateringRefunds.notices.never_sent", String(n.requestsNeverSent)],
     ["admin.cateringRefunds.notices.rerender", String(n.lastPassCounts?.rerender ?? 0)],
+    ["admin.cateringRefunds.notices.recovered", String(n.reversalsObsoletedByRecovery)],
   ];
+  const offLines = Object.entries(n.offSettledCounts).sort(([a], [b]) => a.localeCompare(b));
   return (
     <section className={section} data-testid="inventory-notices">
       <h2 className={h}>{t("admin.cateringRefunds.notices.heading")}</h2>
@@ -232,6 +234,14 @@ function NoticesView({ n, lang }: { n: RefundNoticeInventory; lang: Language }) 
       ) : (
         <ul className="flex flex-col gap-1 font-mono text-xs text-co-text" data-testid="inventory-notices-by-state">
           {lines.map(([k, v]) => <li key={k}>{`${k} ${v}`}</li>)}
+        </ul>
+      )}
+      <h3 className={dt}>{t("admin.cateringRefunds.notices.off_settled")}</h3>
+      {offLines.length === 0 ? (
+        <p className="text-xs text-co-text-muted">{t("admin.cateringRefunds.notices.none")}</p>
+      ) : (
+        <ul className="flex flex-col gap-1 font-mono text-xs text-co-text" data-testid="inventory-notices-off-settled">
+          {offLines.map(([k, v]) => <li key={k}>{`${k} ${v}`}</li>)}
         </ul>
       )}
       <p className="text-xs text-co-text-muted">{t("admin.cateringRefunds.notices.baseline", { n: Object.values(n.baselineByKind).reduce((a, b) => a + b, 0) })}</p>

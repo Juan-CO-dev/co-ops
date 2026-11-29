@@ -82,8 +82,10 @@ export async function GET(req: NextRequest) {
   if (auth) return jsonError(auth, auth === 503 ? "cron_disabled" : "unauthorized");
   if (!cateringRefundsObserveOn(process.env)) return jsonOk({ skipped: "observe_off" });
   let counts: RefundSweepCounts;
-  const sb = getServiceRoleClient();
+  // [FX-11] the client is made INSIDE the try, as on main: a throwing factory is `sweep_failed` + `cron.failure`.
+  let sb: ServiceClient;
   try {
+    sb = getServiceRoleClient();
     counts = await runRefundSweep(sb, { deadlineMs: startedAt + SWEEP_BUDGET_MS });
   } catch (e) {
     if (e instanceof RefundsUnavailableError) {

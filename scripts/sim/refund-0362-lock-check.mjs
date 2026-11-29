@@ -27,10 +27,12 @@
  * mirror rows written by 0359's real F5 / F6, B2 rows written by 0362's real observe. Notices are recorded ON by the
  * REAL operator statement BEFORE any fixture row (its baseline writes nothing: asserted) and OFF again in the cleanup:
  * the control row's `transitions` grows by 2 and two `catering.refund.notices_switch` audit rows remain (SIM ONLY).
- * CLEANUP (finally, always): 0362's ONE order (control row FOR UPDATE -> the two update guards off -> deliveries ->
+ * CLEANUP (finally, always): 0362's ONE order [FX-1] (control row FOR UPDATE -> the fixture's users, quotes, payments
+ * and the observation row FOR UPDATE, ascending, BEFORE any delete -> the two update guards off -> deliveries ->
  * occurrences -> guards on -> installed() true, else rollback), then B1's rows, the requests, the fixture owner's audit
  * rows, the payments, quotes, lead, customer, memberships, users, shop and ledger row by the fixture's ids; the
- * observation row back to its install state. A second read proves every count is 0.
+ * observation row back to its install state. A second read proves every count is 0. L18-L20 prove that FULL order (to
+ * the payment row) against B1's F5, F6 and F8 in both start orders, with the waits observed.
  * PRE-FLIGHT (read-only): the sim only; 0359 and 0362 installed; 0362 intact (installed() true) with notices OFF;
  * NO B1 state / mirror / request row and NO B2 row anywhere (only the fixture's may exist); the observation row in its
  * install state.
@@ -192,6 +194,25 @@ const cleanupOneBody = (f, i) => `select 1 from public.catering_refund_notice_co
     do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $inst$;
     ${capture("r := jsonb_build_object('cleaned', true);")}`;
 
+/** [FX-1] the FULL fixture cleanup of payment i, to the payment row (the holder or racer of L18-L20; rolled back). */
+const fullCleanupBody = (f, i) => `select 1 from public.catering_refund_notice_control where id for update;
+    select 1 from public.users where id in (${[f.owner, f.mgr].sort().map(q).join(',')}) order by id for update;
+    select 1 from public.catering_quotes where id in (${q(f.q[Math.min(i, 6)])}) order by id for update;
+    select 1 from public.catering_payments where id = any(array[${q(f.p[i])}]::uuid[]) order by id for update;
+    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
+    delete from public.catering_refund_notices where payment_id = ${q(f.p[i])};
+    delete from public.catering_refund_notice_occurrences where payment_id = ${q(f.p[i])};
+    alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd;
+    do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $inst$;
+    delete from public.catering_refund_observed where payment_id = ${q(f.p[i])};
+    delete from public.catering_refund_payment_state where payment_id = ${q(f.p[i])};
+    delete from public.catering_refund_requests where payment_id = ${q(f.p[i])};
+    delete from public.catering_payments where id = ${q(f.p[i])};
+    ${capture("r := jsonb_build_object('cleaned_to_payment', true);")}`;
+const f5Body = (f, i) => capture(callInto(`public.catering_refund_read_begin(${q(f.p[i])})`));
+
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
     last_pass_complete = null where id`;
@@ -199,6 +220,10 @@ export function cleanupSQL(f) {
   const P = pArr(f);
   return `begin;
     select 1 from public.catering_refund_notice_control where id for update;
+    select 1 from public.users where id in (${[f.owner, f.mgr].sort().map(q).join(',')}) order by id for update;
+    select 1 from public.catering_quotes where id in (${f.q.map(q).join(',')}) order by id for update;
+    select 1 from public.catering_payments where id = any(${P}) order by id for update;
+    select 1 from public.catering_refund_observation where id for update;
     alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
     alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
     delete from public.catering_refund_notices where payment_id = any(${P});
@@ -432,6 +457,21 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
         const x = order === 'cleanup-first' ? await race(cln, fan, `L17${order[0]}`) : await race(fan, cln, `L17${order[0]}`);
         noDeadlock(x.holder, x.racer); return `blocked=${x.blocked}`;
       });
+    }
+    // ── [FX-1] the FULL fixture cleanup (parents locked first, then B2 -> B1 -> main rows) vs B1's F5 / F6 / F8 ──
+    for (const [label, body] of [['L18 F5 read_begin', (i) => f5Body(f, i)], ['L19 F5 + F6 a whole read', (i) => readBody(f, i, byPay.get(i) ?? [])],
+                                 ['L20 F8 reserve', (i) => reserveBody(f, i)]]) {
+      for (const order of ['cleanup-first', 'b1-first']) {
+        await step(`${label} vs the FULL fixture cleanup (control -> users -> quotes -> payments FOR UPDATE before any delete), ${order}: the second waits at its FIRST lock, no deadlock`, async () => {
+          await fresh(2);
+          const cln = { body: fullCleanupBody(f, 2), role: null, end: 'rollback' }, b1 = { body: body(2), role: SVC, end: 'rollback' };
+          const x = order === 'cleanup-first' ? await race(cln, b1, `${label.split(' ')[0]}${order[0]}`) : await race(b1, cln, `${label.split(' ')[0]}${order[0]}`);
+          noDeadlock(x.holder, x.racer);
+          const cleaned = order === 'cleanup-first' ? x.holder : x.racer;
+          assert.ok(selfTest || cleaned?.ok?.cleaned_to_payment === true, `the cleanup ran to the payment row (${JSON.stringify(cleaned)?.slice(0, 200)})`);
+          return `blocked=${x.blocked}`;
+        });
+      }
     }
     await step('_begin vs B1 F13 sweep_begin: PROCEEDS (the scan reads B1 rows by MVCC)', async () => {
       const x = await proceed({ body: beginBody(), role: SVC }, { body: sweepBody(), role: SVC, end: 'rollback' }, 'BF13');

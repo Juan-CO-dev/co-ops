@@ -126,6 +126,10 @@ group("b2_preflight_refusals", async (db) => {
       "0362: the live body of public.catering_refund_actor_ok(uuid, uuid)"],
     ["assigned_to missing", "alter table public.catering_pipeline drop column assigned_to", "0362: public.catering_pipeline.assigned_to is missing"],
     ["users.language missing", "alter table public.users drop column language", "0362: public.users.language is missing"],
+    ["[FX-15] a B1 column the bodies read (catering_refund_observed.status_changed_at) missing",
+      "alter table public.catering_refund_observed drop column status_changed_at", "0362: public.catering_refund_observed.status_changed_at is missing"],
+    ["[FX-15] a main column the bodies read (user_locations.location_id) missing",
+      "alter table public.user_locations drop column location_id cascade", "0362: public.user_locations.location_id is missing"],
     ["report_settings value not jsonb", "alter table public.report_settings alter column value type text using value::text", "0362: public.report_settings.value is not jsonb"],
     ["report_settings key check without the mode", "alter table public.report_settings drop constraint report_settings_key_check", "0362: public.report_settings has no CHECK admitting the key digest_delivery_mode"],
     ["a b2_ready already present", "create function public.catering_refund_b2_ready() returns boolean language sql as $$ select true $$", "0362: functions of B2's names already exist"],
@@ -158,6 +162,8 @@ group("b2_installed_false_on_each_drift", async (db) => {
     ["a same-name guard calling another function", "drop trigger catering_refund_notices_guard_ins on public.catering_refund_notices; create trigger catering_refund_notices_guard_ins before insert on public.catering_refund_notices for each row execute function public.catering_refund_notice_occurrences_guard_ins()"],
     ["an extra trigger", "create trigger zz_extra before insert on public.catering_refund_notice_control for each row execute function public.catering_refund_notice_occurrences_guard_ins()"],
     ["SELECT granted to service_role", "grant select on public.catering_refund_notices to service_role"],
+    ["[FX-14] a COLUMN-only SELECT granted to service_role", "grant select (envelope) on public.catering_refund_notices to service_role"],
+    ["[FX-14] a COLUMN-only UPDATE granted to authenticated", "grant update (state) on public.catering_refund_notices to authenticated"],
     ["RLS off", "alter table public.catering_refund_notice_occurrences disable row level security"],
     ["a function's owner changed", "create role stranger; alter function public.catering_refund_notice_mode() owner to stranger"],
     ["a function made invoker", "alter function public.catering_refund_notice_customer(uuid) security invoker"],
@@ -232,7 +238,7 @@ group("b2_worker_rpcs_are_service_role_only / b2_private_are_owner_only", async 
     "catering_refund_notice_observe(integer)", "catering_refund_notice_settle(uuid, uuid, text, text, text)", "catering_refund_notice_summary(uuid[])"];
   eq(fam.filter((f) => f.svc).map((f) => f.sig).sort(), WORKER.sort(), "service_role executes exactly the eight worker functions");
   check(fam.every((f) => !f.anon && !f.auth && !f.pub), "anon / authenticated / PUBLIC execute nothing of B2");
-  eq(fam.length, 42, "the B2 family is 42 functions (34 private + 8 worker)");
+  eq(fam.length, 43, "the B2 family is 43 functions (35 private + 8 worker; FX-12 added the baseline batch constant)");
   await db.exec("set role service_role");
   await refuses(() => db.query("select public.catering_refund_notices_set(true)"), "permission denied", "service_role cannot run the operator statement");
   await refuses(() => db.query("select * from public.catering_refund_notices"), "permission denied", "service_role cannot read the deliveries table");
@@ -908,8 +914,9 @@ group("tell_waits_for_success (BB3 BB6 BB8)", async (db) => {
   await db.query("update public.catering_customers set email = 'new-mailbox@example.test' where id = $1", [s.cust]);
   await step(db, s);
   eq([(await receipt(db, r4.id)).state, (await receipt(db, r4.id)).reason], ["suppressed", "recipient_changed"], "the payer's address changed after decide: suppressed/recipient_changed (terminal, never re-addressed) [BB3] [DR-14]");
+  eq(await tells(r4), 1, "…its staff item at once: in the SAME pass, before any other scan (`_end`'s tells) [FX-6]");
   await step(db, s);
-  eq(await tells(r4), 1, "…its staff item at once");
+  eq(await tells(r4), 1, "…and once only");
   await db.query("update public.catering_customers set email = 'customer@example.test' where id = $1", [s.cust]);
   // [BB6] a tell derived while succeeded, the refund fails before its first attempt: obsolete, never sent
   const p5 = await s.w.pay(s.q, "balance", 9000, { customer: null }); s.payments.set(p5.id, p5);
@@ -1547,6 +1554,401 @@ group("no_row_is_stuck (property: seeded random interleavings)", async (db) => {
   for (let i = 0; i < 12; i++) { await later(db, "5 days"); await step(db, s); }
   const open_ = await rows(db, "select kind, state from public.catering_refund_notices where state in ('new', 'held', 'scheduled', 'deferred', 'possibly_sent')");
   eq(open_, [], "after enough passes every delivery row is terminal (nothing is stuck) [Y5] [B2-20]");
+});
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// H2 the fix round (RULINGS-refundB2-fix.md FX-1 .. FX-17): one named group per ruling
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+const custCalls = (prov) => prov.calls.filter((c) => /^customer/.test(c.envelope.to ?? "")).length;
+const inventory = async (db) => (await one(db, "select public.catering_refund_notice_inventory() as r")).r;
+
+group("fx1_full_fixture_cleanup_locks_parents_first (FX-1)", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s);
+  check((await count(db, "select count(*) as n from public.catering_refund_observed where payment_id = $1", [s.p.id])) === 1, "fixture: a mirror row, a state row and B2 rows on the payment");
+  // THE full procedure (0362 header, FX-1): control -> users -> quotes -> payments FOR UPDATE (ascending, one statement
+  // each) BEFORE any delete; then B2's rows (guards off / on, installed() true), then B1's rows, then main's rows.
+  await db.exec(`begin;
+    select 1 from public.catering_refund_notice_control where id for update;
+    select 1 from public.users where id in ('${s.owner}', '${s.mgr}') order by id for update;
+    select 1 from public.catering_quotes where id = '${s.q}' order by id for update;
+    select 1 from public.catering_payments where id = '${s.p.id}' order by id for update;
+    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
+    delete from public.catering_refund_notices where payment_id = '${s.p.id}';
+    delete from public.catering_refund_notice_occurrences where payment_id = '${s.p.id}';
+    alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd;
+    do $$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $$;
+    delete from public.catering_refund_observed where payment_id = '${s.p.id}';
+    delete from public.catering_refund_payment_state where payment_id = '${s.p.id}';
+    delete from public.catering_refund_requests where payment_id = '${s.p.id}';
+    delete from public.catering_payments where id = '${s.p.id}';
+    commit;`);
+  eq([await count(db, "select count(*) as n from public.catering_payments where id = $1", [s.p.id]),
+      await count(db, "select count(*) as n from public.catering_refund_notice_occurrences"),
+      (await one(db, "select public.catering_refund_notices_installed() i")).i], [0, 0, true],
+    "the full cleanup (parents locked first, then B2 -> B1 -> main rows child-first) runs to the payment and leaves installed() true");
+  // both sim scripts' cleanups take the parents FOR UPDATE before their FIRST delete (the order the sim proves L18-L20)
+  const c62 = await import("./sim/refund-0362-lock-check.mjs");
+  const c59 = await import("./sim/refund-0359-lock-check.mjs");
+  const f62 = c62.fixture();
+  const f59 = c59.fixture ? c59.fixture() : null;
+  const texts = [["0362 lock check", c62.cleanupSQL({ ...f62, opened: true })]];
+  if (f59) texts.push(["0359 lock check --stage 0362", c59.cleanupSQL({ ...f59, created: ["b3"], opened: true }, "0362")],
+                      ["0359 lock check --stage 0359", c59.cleanupSQL({ ...f59, created: ["b2", "b3"] }, "0359")]);
+  for (const [what, sql] of texts) {
+    const at = (re) => { const m = sql.search(re); return m; };
+    const users = at(/from public\.users where id in \([^)]*\) order by id for update/);
+    const quotes = at(/from public\.catering_quotes where id in \([^)]*\) order by id for update/);
+    const pays = at(/from public\.catering_payments where id = any\([^)]*\) order by id for update/);
+    const obs = at(/from public\.catering_refund_observation where id for update/);
+    const del = at(/\bdelete from /);
+    check(users > -1 && quotes > users && pays > quotes && obs > pays && del > obs,
+      `${what}: users -> quotes -> payments -> observation FOR UPDATE, all before the first delete (${[users, quotes, pays, obs, del].join(",")})`);
+    if (/notice_control/.test(sql)) check(at(/catering_refund_notice_control where id for update/) < users, `${what}: the control row first`);
+  }
+});
+
+group("fx2_one_mailbox_once_per_occurrence (FX-2)", async (db) => {
+  const s = await scene2(db);
+  await later(db, "2 hours");
+  const gm = await s.w.user("gm", { email: "gm-fx2@example.test" });
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  await read(db, p, { refunds: [] });
+  const q = await request(db, s, p, { armedAgo: "1 hour", by: gm });
+  const prov = fakeProvider();
+  let handed = null;
+  // the issuer's (or the contact's) row is sent; then its mailbox is handed to the OTHER, still-undecided recipient
+  await step(db, s, { provider: prov, tamper: async (row, stage) => {
+    if (stage !== "before_decide" || handed || prov.calls.length !== 1) return;
+    handed = prov.calls[0].envelope.to;
+    const from = (await one(db, "select id from public.users where email = $1", [handed])).id;
+    const to = from === gm ? s.mgr : gm;
+    await db.query("update public.users set email = 'moved-away-fx2@example.test' where id = $1", [from]);
+    await db.query("update public.users set email = $2 where id = $1", [to, handed]);
+  } });
+  check(handed !== null, "fixture: one recipient was sent, then its mailbox was handed to the other (the other's decide saw it move)");
+  for (let i = 0; i < 3; i++) await step(db, s, { provider: prov });
+  const rows = await deliveries(db, "kind = 'staff_unconfirmed' and request_id = $1", [q]);
+  eq(rows.map((d) => `${d.state}${d.reason ? "/" + d.reason : ""}`).sort(), ["accepted", "obsolete/duplicate_destination"],
+    "the second recipient's decision refuses the mailbox the first already froze: obsolete / duplicate_destination");
+  eq(prov.calls.filter((c) => c.envelope.to === handed).length, 1, "exactly ONE provider call to that mailbox for the occurrence");
+  eq(rows.find((d) => d.state === "obsolete").recipient_address, null, "…and no address is frozen on the refused row");
+});
+
+group("fx3_currency_usd_only (FX-3)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  const { ownerOf } = await import("./sql-harness-0359-kit.mjs");
+  for (const [cur, amount] of [["eur", 1500], ["jpy", 1500]]) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = { ...refund(p, amount), currency: cur };
+    s.stripe.set(p.id, [r]);
+    // B1 mirrors a refund in the payment's own currency (0359 F6 requires refund currency = the owner's)
+    const rd = await read(db, p, { refunds: [r], owner: ownerOf(p, { currency: cur }) });
+    eq(rd.result, "complete", `fixture: B1 mirrors a ${cur} refund (a complete read)`);
+    eq((await one(db, "select currency from public.catering_refund_observed where refund_id = $1", [r.id])).currency, cur, `…in ${cur}`);
+    await observe(db);
+    await step(db, s, { provider: prov });
+    const d = await receipt(db, r.id);
+    eq([d.state, d.reason, d.currency], ["suppressed", "currency_unsupported", cur], `${cur}: decide withholds the receipt (suppressed / currency_unsupported), the currency frozen`);
+    eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_tell_customer' and refund_id = $1", [r.id]), 1,
+      `${cur}: the staff item is raised (the refund is real; staff tell the customer)`);
+  }
+  eq(custCalls(prov), 0, "no provider call to a customer for either currency");
+  // the send gate's own check: a usd receipt whose frozen currency is not usd at begin_io
+  const r = await scheduledReceipt(db, s);
+  await fx(db, "update public.catering_refund_notices set currency = 'eur' where refund_id = $1 and kind = 'customer_receipt'", [r.id]);
+  const before = custCalls(prov);
+  // the pre-send read completes in eur (the payment's own currency now), so begin_io reaches its currency check
+  await step(db, s, { provider: prov, stripe: new Map([[s.p.id, [{ ...r, currency: "eur" }]]]),
+    readOptions: (p) => ({ owner: ownerOf(p, { currency: "eur" }) }) });
+  eq([(await receipt(db, r.id)).state, (await receipt(db, r.id)).reason, custCalls(prov) - before], ["suppressed", "currency_unsupported", 0],
+    "begin_io refuses a receipt frozen in another currency (suppressed / currency_unsupported, no call)");
+});
+
+group("fx4_observed_reversal_back_to_succeeded_is_counted (FX-4)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await seen(db, s, [r], p); await step(db, s, { provider: prov }); // the receipt is decided (scheduled)
+  r.status = "requires_action"; await later(db, "1 minute"); await mirror(db, s, p, [r]); await observe(db);
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_reversal' and refund_id = $1", [r.id]), 1,
+    "fixture: B2 OBSERVED requires_action after the decided receipt (a staff notice is raised, not yet sent)");
+  r.status = "succeeded"; await mirror(db, s, p, [r]); await observe(db); // back to succeeded before the notices cron runs
+  const before = prov.calls.length;
+  await step(db, s, { provider: prov });
+  eq((await deliveries(db, "kind = 'staff_reversal' and refund_id = $1", [r.id])).map((d) => d.state), ["obsolete"],
+    "the 'needs action' notice is not mailed: its status is no longer the refund's (the receipt was true) [BB1 narrowed]");
+  eq(prov.calls.slice(before).filter((c) => /needs action/.test(c.envelope.subject ?? "") || c.envelope.text === "staff_reversal").length, 0, "…no provider call for it");
+  eq(Number((await inventory(db)).reversals_obsoleted_by_recovery), 1, "…and the inventory counts it (reversals_obsoleted_by_recovery = 1)");
+});
+
+group("fx5_succeeded_after_withheld_or_failure_notice (FX-5)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  const revs = async (r) => (await rows(db, `select o.observed_status, d.state, d.sentence_key from public.catering_refund_notice_occurrences o
+      join public.catering_refund_notices d on d.occurrence_id = o.id where o.kind = 'staff_reversal' and o.refund_id = $1 order by o.observed_seq`, [r.id]))
+    .map((x) => `${x.observed_status}:${x.state}:${x.sentence_key}`);
+  // (a) first seen failed: the receipt withheld, the failure notice sent; later seen succeeded: a staff notice, no customer email
+  const p1 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p1.id, p1);
+  const r1 = refund(p1, 300, { status: "failed" });
+  await seen(db, s, [r1], p1); await step(db, s, { provider: prov });
+  eq((await receipt(db, r1.id)).state, "withheld", "fixture (a): first seen failed, the receipt is withheld");
+  r1.status = "succeeded"; await later(db, "1 minute"); await mirror(db, s, p1, [r1]); await observe(db); await step(db, s, { provider: prov });
+  eq(await revs(r1), ["failed:accepted:failed:r_not_sent", "succeeded:accepted:succeeded:r_not_sent"],
+    "(a) a sighting of succeeded after a withheld receipt raises a staff notice 'now succeeded; we did not email the customer'");
+  // (b) a receipt sent, then failed (notice sent), then succeeded: a staff notice saying the receipt was sent
+  const r2 = await scheduledReceipt(db, s, { amount: 400 });
+  await step(db, s, { provider: prov });
+  eq((await receipt(db, r2.id)).state, "accepted", "fixture (b): the receipt was sent");
+  r2.status = "failed"; await later(db, "1 minute"); await mirror(db, s, s.p, [r2]); await observe(db); await step(db, s, { provider: prov });
+  r2.status = "succeeded"; await later(db, "1 minute"); await mirror(db, s, s.p, [r2]); await observe(db); await step(db, s, { provider: prov });
+  eq(await revs(r2), ["failed:accepted:failed:r_sent", "succeeded:accepted:succeeded:r_sent"], "(b) succeeded after a sent failure notice: a staff notice (the receipt sentence stays true)");
+  eq(custCalls(prov), 1, "never a second customer email: only (b)'s one receipt reached the customer by then (Juan Q1)");
+  // (c) a plain succeeded refund (nothing withheld, no failure notice): no extra notice
+  const p3 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p3.id, p3);
+  const r3 = refund(p3, 500);
+  await seen(db, s, [r3], p3); await step(db, s, { provider: prov }); await later(db, "32 minutes"); await step(db, s, { provider: prov });
+  await mirror(db, s, p3, [r3]); await observe(db); await step(db, s, { provider: prov });
+  eq(await revs(r3), [], "(c) a refund only ever succeeded raises no staff_reversal");
+});
+
+group("fx6_tell_in_the_same_pass (FX-6)", async (db) => {
+  const s = await scene2(db);
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await seen(db, s, [r], p); await step(db, s); await later(db, "32 minutes");
+  await db.query("update public.catering_customers set email = 'moved-fx6@example.test' where id = $1", [s.cust]);
+  const out = await step(db, s); // begin_io: recipient_changed; _end derives the tell IN THIS PASS
+  eq([(await receipt(db, r.id)).state, (await receipt(db, r.id)).reason], ["suppressed", "recipient_changed"], "fixture: the payer's address changed: suppressed / recipient_changed");
+  eq([await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_tell_customer' and refund_id = $1", [r.id]),
+      await count(db, "select count(*) as n from public.catering_refund_notices where kind = 'staff_tell_customer' and refund_id = $1", [r.id])], [1, 1],
+    "the tell occurrence AND its delivery exist when that pass ends: no further scan needed [BB3] [FX-6]");
+  check(Number(out.end?.tells ?? 0) >= 1, `_end reports the tells it raised (${js(out.end)})`);
+  await db.query("update public.catering_customers set email = 'customer-restored@example.test' where id = $1", [s.cust]);
+});
+
+group("fx7_off_settled_counts_cumulative (FX-7)", async (db) => {
+  const s = await scene2(db);
+  const mk = async () => { const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p); const r = refund(p, 300); await seen(db, s, [r], p); return r; };
+  const age = (r) => fx(db, "update public.catering_refund_notices set created_at = created_at - interval '72 hours' where refund_id = $1 and kind = 'staff_dashboard_refund'", [r.id]);
+  const rOn = await mk(), rOff = await mk(), rMaint = await mk();
+  await age(rOn);
+  let b = await beginRaw(db); await endRaw(db, b.claim_id); // ON: settled by the scan's dated ends
+  eq((await deliveries(db, "refund_id = $1 and kind = 'staff_dashboard_refund'", [rOn.id])).map((d) => d.state), ["too_late"], "fixture: one staff row too_late while ON");
+  await noticesSet(db, false);
+  await age(rOff);
+  b = await beginRaw(db);
+  eq([b.claimed, b.reason], [false, "notices_not_recorded"], "OFF: _begin runs the dated ends only");
+  eq((await control(db)).off_settled_counts, { "too_late:-": 1 }, "the OFF settlement is counted on the control row, by state:reason; the ON one is not");
+  await noticesSet(db, true);
+  await age(rMaint);
+  b = await beginRaw(db, 50, true);
+  eq([b.claimed, b.reason], [false, "maintenance"], "maintenance: the dated ends only");
+  eq((await control(db)).off_settled_counts, { "too_late:-": 2 }, "…counted too, cumulatively");
+  const inv = await inventory(db);
+  eq([inv.control.off_settled_counts, inv.by_kind_state["staff_dashboard_refund:too_late:-"]], [{ "too_late:-": 2 }, 3],
+    "the inventory shows the OFF / maintenance count (2) beside the all-time terminal count of the same reason (3)");
+});
+
+group("fx9_guard_checks_kind_decision_attempts (FX-9)", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 700);
+  await seen(db, s, [r]);
+  // a decided receipt (scheduled), an UNDECIDED deferred staff row, a decided scheduled staff row
+  let b = await beginRaw(db);
+  const rc = rowOf(b, (x) => x.kind === "customer_receipt");
+  await rpc(db, "catering_refund_notice_decide", [rc.notice_id, b.claim_id, rc.address_fp, rc.principal, "open"]);
+  const st = rowOf(b, (x) => x.kind === "staff_dashboard_refund");
+  await rpc(db, "catering_refund_notice_decide", [st.notice_id, b.claim_id, st.address_fp, st.principal, "deferred"]);
+  await endRaw(db, b.claim_id);
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  await seen(db, s, [refund(p2, 300)], p2);
+  b = await beginRaw(db);
+  const st2 = rowOf(b, (x) => x.kind === "staff_dashboard_refund" && x.payment_id === p2.id);
+  await rpc(db, "catering_refund_notice_decide", [st2.notice_id, b.claim_id, st2.address_fp, st2.principal, "open"]);
+  await endRaw(db, b.claim_id);
+  eq([(await one(db, "select state from public.catering_refund_notices where id = $1", [rc.notice_id])).state,
+      (await one(db, "select state, recipient_decided_at is null as und from public.catering_refund_notices where id = $1", [st.notice_id])),
+      (await one(db, "select state from public.catering_refund_notices where id = $1", [st2.notice_id])).state],
+    ["scheduled", { state: "deferred", und: true }, "scheduled"], "fixture: a scheduled receipt, an undecided deferred staff row, a scheduled staff row");
+  const tryEdge = async (stepName, sql, params, needle, what) => {
+    await db.exec("begin");
+    await db.query("select set_config('co_ops.refund_notice_step', $1, true)", [stepName]);
+    await refuses(() => db.query(sql, params), needle, what);
+    await db.exec("rollback");
+  };
+  await tryEdge("S5", "update public.catering_refund_notices set state = 'obsolete', settled_at = now() where id = $1", [rc.notice_id],
+    "(staff_only)", "S5 (scheduled -> obsolete, a valid pair) on a RECEIPT");
+  await tryEdge("B1", `update public.catering_refund_notices set state = 'possibly_sent', attempts = 1, idempotency_key = 'k', envelope = '{}'::jsonb,
+      envelope_fp = repeat('a', 64), sent_to = 'x@example.test', sent_from = 'f', provider_fp = '0123456789abcdef', first_io_at = now(), io_cutoff_at = now() where id = $1`,
+    [st.notice_id], "(decided_only)", "B1 (deferred -> possibly_sent, a valid pair) on an UNDECIDED row");
+  await tryEdge("D4", "update public.catering_refund_notices set state = 'scheduled', recipient_decided_at = now(), recipient_address = 'x@example.test' where id = $1",
+    [st.notice_id], "(customer_only)", "D4 (deferred -> scheduled, a valid pair) on a STAFF row");
+  await tryEdge("D7", "update public.catering_refund_notices set state = 'deferred', evaluations = 1 where id = $1", [st2.notice_id],
+    "(customer_only)", "D7 (scheduled -> deferred, a valid pair) on a STAFF row");
+  await tryEdge("S1", "update public.catering_refund_notices set state = 'scheduled' where id = $1", [rc.notice_id],
+    "refund_notice_bad_transition", "S1 from a state it does not leave (control: the pair check still runs first)");
+  // B5 / T1 on an attempted receipt
+  await later(db, "32 minutes");
+  await step(db, s, { provider: fakeProvider({ answer: "hang" }) });
+  eq((await receipt(db, r.id)).state, "possibly_sent", "fixture: the receipt is possibly_sent (attempt 1)");
+  await tryEdge("B5", "update public.catering_refund_notices set state = 'possibly_sent' where id = $1", [rc.notice_id],
+    "(attempted_only)", "B5 (possibly_sent -> possibly_sent) without counting the attempt");
+  await db.exec("begin");
+  await db.query("select set_config('co_ops.refund_notice_step', 'B5', true)");
+  await db.query("update public.catering_refund_notices set attempts = attempts + 1 where id = $1", [rc.notice_id]);
+  await db.query("select set_config('co_ops.refund_notice_step', 'T1', true)");
+  await refuses(() => db.query("update public.catering_refund_notices set state = 'send_failed', settled_at = now() where id = $1", [rc.notice_id]),
+    "(first_attempt_only)", "T1 send_failed on a SECOND attempt (a refusal there is not definite)");
+  await db.exec("rollback");
+});
+
+group("fx12_baseline_completes_in_batches (FX-12)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  // refunds sighted while ON, receipts never attempted; then OFF, and every status changes; plus first sights while OFF
+  const changed = [];
+  for (let i = 0; i < 5; i++) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = refund(p, 300 + i); await seen(db, s, [r], p); changed.push([p, r]);
+  }
+  await noticesSet(db, false);
+  for (const [p, r] of changed) { r.status = "failed"; await mirror(db, s, p, [r]); }
+  for (let i = 0; i < 3; i++) { const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p); await mirror(db, s, p, [refund(p, 200 + i)]); }
+  // a batch of 2 (the constant re-emitted in this disposable database only), so the baseline needs several batches
+  await db.exec("create or replace function public.catering_refund_notice_baseline_batch() returns integer language sql immutable set search_path = pg_catalog, public as $$ select 2 $$");
+  const set = await noticesSet(db, true);
+  check(Number(set.baseline_overflow) === 0 && Number(set.baseline_batches) >= 4, `notices_set(true) baselined EVERYTHING in ${set.baseline_batches} batches; overflow ${set.baseline_overflow}`);
+  await db.exec("create or replace function public.catering_refund_notice_baseline_batch() returns integer language sql immutable set search_path = pg_catalog, public as $$ select 5000 $$");
+  eq((await one(db, "select public.catering_refund_notices_installed() i")).i, true, "fixture: the constant restored, installed() true");
+  for (let i = 0; i < 2; i++) await step(db, s, { provider: prov });
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_reversal' and decision = 'live'"), 0,
+    "no LIVE change notice from the OFF period: every changed status was baselined at the turn-on (no unbaselined remainder) [B2-4]");
+  eq(await count(db, `select count(*) as n from public.catering_refund_notice_occurrences o where o.kind = 'refund_sighting' and o.decision = 'baseline'
+                        and o.observed_status = 'failed'`), 5, "…the five OFF-period changes are baseline sightings");
+  eq(custCalls(prov), 0, "…and no customer email for any of them");
+});
+
+group("fx13_summary_tell_only_while_the_refund_stands (FX-13)", async (db) => {
+  const s = await scene2(db);
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: null }); s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await seen(db, s, [r], p); await step(db, s); await step(db, s);
+  const tellOf = async () => (await one(db, "select public.catering_refund_notice_summary(array[$1]::uuid[]) as r", [s.q])).r.quotes[0].refunds.find((x) => x.refund_id === r.id).tell;
+  eq(await tellOf(), true, "fixture: a no-payer receipt, succeeded: the tell was raised and the summary says so");
+  r.status = "failed"; await later(db, "1 minute"); await mirror(db, s, p, [r]); await observe(db);
+  eq(await tellOf(), false, "the refund failed afterwards: the summary no longer says 'tell the customer' (the reversal notice covers it) [BB6]");
+});
+
+group("fx14_every_function_listed_and_private_closed (FX-14)", async (db) => {
+  const created = [...M0362.matchAll(/^create function public\.(\w+)\(/gm)].map((m) => m[1]).sort();
+  const live = (await rows(db, `select p.proname || '(' || oidvectortypes(p.proargtypes) || ')' as sig, p.proname as name,
+      has_function_privilege('public', p.oid, 'EXECUTE') as pub, has_function_privilege('anon', p.oid, 'EXECUTE') as anon,
+      has_function_privilege('authenticated', p.oid, 'EXECUTE') as auth, has_function_privilege('service_role', p.oid, 'EXECUTE') as svc
+    from pg_proc p where p.pronamespace = 'public'::regnamespace and (p.proname like 'catering\\_refund\\_notice%' or p.proname = 'catering_refund_b2_ready')`));
+  eq(live.map((f) => f.name).sort(), created, "pg_proc census: the family is EXACTLY the functions the file creates");
+  const priv = M0362.slice(M0362.indexOf("-- ── Privileges"), M0362.indexOf("-- ── Assertions"));
+  const [revokeOnly, workers] = priv.split("loop;").slice(0, 2).map((part) => [...part.matchAll(/'(catering_refund_[a-z_0-9]+\([^']*\))'/g)].map((m) => m[1]));
+  eq([...revokeOnly, ...workers].sort(), live.map((f) => f.sig).sort(), "every function the file creates is named in its privilege block (none inherits a default)");
+  for (const f of live) {
+    const isWorker = workers.includes(f.sig);
+    eq([f.sig, f.pub, f.anon, f.auth, f.svc], [f.sig, false, false, false, isWorker], `${f.sig}: no EXECUTE for PUBLIC / anon / authenticated${isWorker ? "; service_role only" : "; private (owner only)"}`);
+  }
+});
+
+group("fx15_preflight_lists_every_dependency_column (FX-15)", async (db) => {
+  // the pre-flight's own list
+  const pre = M0362.slice(M0362.indexOf("-- Dependency columns"), M0362.indexOf("as x(tbl, col) loop"));
+  const listed = new Set([...pre.matchAll(/\('(\w+)', '(\w+)'\)/g)].map((m) => `${m[1]}.${m[2]}`));
+  const tables = new Set([...M0362.slice(0, M0362.indexOf("-- Dependency columns")).matchAll(/'(\w+)'/g)].map((m) => m[1]));
+  const B2 = new Set(["catering_refund_notice_control", "catering_refund_notice_occurrences", "catering_refund_notices"]);
+  const cols = new Map();
+  for (const r of await rows(db, "select table_name, column_name from information_schema.columns where table_schema = 'public'")) {
+    if (!cols.has(r.table_name)) cols.set(r.table_name, new Set());
+    cols.get(r.table_name).add(r.column_name);
+  }
+  const KW = new Set(["where", "on", "join", "left", "inner", "cross", "order", "group", "limit", "for", "set", "values", "using", "returning", "select", "and", "or", "union", "as", "lateral"]);
+  const need = new Set();
+  const bodies = [...M0362.matchAll(/create function public\.(\w+)\([\s\S]*?\$\$([\s\S]*?)\$\$;/g)];
+  check(bodies.length >= 40, `the census reads every body (${bodies.length})`);
+  for (const [, , body] of bodies) {
+    const bind = new Map();
+    const add = (a, t) => { if (KW.has(a) || B2.has(t) || !cols.has(t)) return; if (!bind.has(a)) bind.set(a, new Set()); bind.get(a).add(t); };
+    for (const m of body.matchAll(/public\.(\w+)\s+([a-z]\w*)\b(?!\s*\()/g)) add(m[2], m[1]);
+    for (const m of body.matchAll(/\b([a-z]\w*)\s+public\.(\w+)%rowtype/g)) add(m[1], m[2]);
+    for (const m of body.matchAll(/\b([a-z]\w*)\.([a-z_]\w*)\b/g)) {
+      const ts = bind.get(m[1]);
+      if (!ts) continue;
+      for (const t of ts) if (cols.get(t).has(m[2])) need.add(`${t}.${m[2]}`);
+    }
+    for (const m of body.matchAll(/insert into public\.(\w+) \(([^)]*)\)/g)) {
+      if (B2.has(m[1])) continue;
+      for (const c of m[2].split(",").map((x) => x.trim())) need.add(`${m[1]}.${c}`);
+    }
+    for (const m of body.matchAll(/\bpublic\.(\w+)\b(?!\s*\()/g)) if (!B2.has(m[1]) && cols.has(m[1])) check(tables.has(m[1]), `table ${m[1]} is in the pre-flight's relation list`);
+  }
+  const missing = [...need].filter((x) => !listed.has(x)).sort();
+  eq(missing, [], `every main / B1 column a 0362 body names is in the pre-flight list (${need.size} found)`);
+  // and the list holds nothing that does not exist
+  const unknown = [...listed].filter((x) => { const [t, c] = x.split("."); return !cols.get(t)?.has(c); });
+  eq(unknown, [], "every listed column exists in the real schema");
+});
+
+group("fx16_first_sight_non_success_receipt_never_sends (FX-16)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  const made = [];
+  for (const status of ["failed", "canceled", "pending", "requires_action", null]) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = refund(p, 300, { status });
+    await seen(db, s, [r], p);
+    eq((await receipt(db, r.id))?.state, "new", `first sight ${status}: a LIVE receipt is born new (GLM p2 F1's premise)`);
+    made.push([status, r]);
+  }
+  for (let i = 0; i < 3; i++) { await later(db, "40 minutes"); await step(db, s, { provider: prov }); }
+  for (const [status, r] of made) {
+    const d = await receipt(db, r.id);
+    const want = status === "failed" ? "withheld/refund_failed" : status === "canceled" ? "withheld/refund_canceled" : "held/-";
+    eq(`${d.state}/${d.reason ?? "-"}`, want, `first sight ${status}: decide D4 classifies it under the payment lock (${want}), never scheduled`);
+  }
+  await fx(db, "update public.catering_refund_notices set created_at = created_at - interval '50 days' where kind = 'customer_receipt'");
+  await step(db, s, { provider: prov });
+  for (const [status, r] of made.filter(([st]) => st !== "failed" && st !== "canceled")) {
+    eq(`${(await receipt(db, r.id)).state}/${(await receipt(db, r.id)).reason}`, "timeout/held_too_long", `first sight ${status}: reaches its dated end (S3, 50 days)`);
+  }
+  eq(custCalls(prov), 0, "not one provider call to the customer for any of the five [disproves GLM p2 F1]");
+});
+
+group("fx17_transient_env_outcome_at_begin_io_is_not_terminal (FX-17)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  for (const transient of ["deferred", "read_incomplete"]) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = refund(p, 300);
+    await seen(db, s, [r], p); await step(db, s, { provider: prov }); await later(db, "32 minutes");
+    const out = await step(db, s, { provider: prov, ioOutcome: (row) => (row.kind === "customer_receipt" && row.refund_id === r.id ? transient : null) });
+    const io = out.rows.flatMap((x) => x.steps).find(([n, v]) => n === "begin_io" && v.result !== "go");
+    const d = await receipt(db, r.id);
+    eq([io?.[1]?.result, d.state, d.reason, d.evaluations], ["deferred", "deferred", null, 1],
+      `${transient} at begin_io: back to the retry ladder (deferred, one evaluation), NOT suppressed / allowlist_closed`);
+    await later(db, "1 minute");
+    await step(db, s, { provider: prov });
+    eq((await receipt(db, r.id)).state, "accepted", `${transient}: the next pass with the gate open sends it`);
+  }
+  // a DEFINITE outcome stays terminal
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await seen(db, s, [r], p); await step(db, s, { provider: prov }); await later(db, "32 minutes");
+  await step(db, s, { provider: prov, ioOutcome: (row) => (row.kind === "customer_receipt" ? "not_allowlisted" : null) });
+  eq([(await receipt(db, r.id)).state, (await receipt(db, r.id)).reason], ["suppressed", "not_allowlisted"], "a definite outcome (not_allowlisted) is terminal, as before");
+  const any = (await deliveries(db))[0];
+  await refuses(() => rpc(db, "catering_refund_notice_begin_io", [any.id, any.id, null, "bogus", "x@example.test", "{}", "f", null, providerFp(), null]),
+    "invalid_request", "an env outcome outside the closed list is refused before any lock");
 });
 
 // @@GROUPS-END@@

@@ -58,14 +58,31 @@ describe("the protected files have no B2 change [BB-3] [BB10] [AA1]", () => {
     "lib/jobs-registry.ts", "lib/cron-route-lease.ts", "lib/catering/refund-observe.ts", "supabase/migrations/0359_catering_refund_mirror.sql",
     "supabase/migrations/0358_catering_refund_roles.sql"];
   const git = (args: string[]) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  let base: string | null = null;
-  try {
-    git(["rev-parse", "--verify", "--quiet", "origin/main"]);
-    // the merge base, so a change that landed on main after the branch point is not read as B2's
-    base = git(["merge-base", "origin/main", "HEAD"]);
-  } catch {
-    base = null;
+  const mergeBase = (): string | null => {
+    try {
+      git(["rev-parse", "--verify", "--quiet", "origin/main"]);
+      // the merge base, so a change that landed on main after the branch point is not read as B2's
+      return git(["merge-base", "origin/main", "HEAD"]);
+    } catch {
+      return null;
+    }
+  };
+  let base = mergeBase();
+  // [Opus F2] [Fable F10] CI checks out ONE commit (fetch-depth 1): there the base is FETCHED (main and the checked-out
+  // ref, 200 deep, so the merge commit's parents exist), and a base that still cannot be found FAILS the run, never skips.
+  const inCi = !!process.env.CI;
+  if (base === null && inCi) {
+    try {
+      const head = process.env.GITHUB_REF ? [`+${process.env.GITHUB_REF}:refs/remotes/origin/ci-head`] : [];
+      execFileSync("git", ["fetch", "--no-tags", "--depth=200", "origin", "+refs/heads/main:refs/remotes/origin/main", ...head], { stdio: "ignore", timeout: 60_000 });
+    } catch {
+      // the check below fails the run
+    }
+    base = mergeBase();
   }
+  it.runIf(inCi)("[Opus F2] [Fable F10] in CI the merge base with origin/main EXISTS (the protected-file diff cannot be skipped there)", () => {
+    expect(base, "CI could not resolve the merge base with origin/main: the protected-file diff did not run").not.toBeNull();
+  });
   it.skipIf(base === null)("[BB-3] [BB10] [AA1] git diff --quiet <merge-base with origin/main> -- the protected files (working tree included)", () => {
     let changed = "";
     try {
@@ -75,7 +92,7 @@ describe("the protected files have no B2 change [BB-3] [BB10] [AA1]", () => {
     }
     expect(changed, "protected files changed by B2").toBe("");
   });
-  it.runIf(base === null)("origin/main is not available in this checkout: the protected-file diff is SKIPPED (fetch origin to run it)", () => {
+  it.runIf(base === null && !inCi)("origin/main is not available in this LOCAL checkout: the protected-file diff is SKIPPED (fetch origin to run it; in CI it fails instead)", () => {
     expect(base).toBeNull();
   });
 });

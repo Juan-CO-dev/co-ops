@@ -13,6 +13,8 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { jsx } from "react/jsx-runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("server-only", () => ({}));
+
 import { TranslationProvider } from "@/lib/i18n/provider";
 import { RefundPanel } from "@/components/catering/quotes/RefundPanel";
 import { refundSummaryFromRpc, type RefundSummary, type RefundSummaryNotices } from "@/lib/catering/refunds-shared";
@@ -96,6 +98,20 @@ const okNotices = (over: Partial<RefundSummaryNotices> = {}): RefundSummaryNotic
   refunds: LINES.map(([k, line]) => ({ refundId: refundId(k), line, tell: false })), ...over,
 });
 const allRefunds = () => pay({ refunds: LINES.map(([k]) => ref({ refund_id: refundId(k) })) });
+const BOUND = "re_test_line_bound";
+const boundRequest = (over: Record<string, unknown> = {}) => ({
+  id: R1, status: "submitted", armed: true, amount_cents: 5000, reason_code: "customer_cancelled", trigger: "panel", requested_by: U,
+  requested_at: "2026-11-27T09:00:00Z", armed_at: "2026-11-27T09:00:05Z", releasable_at: "2026-11-28T09:00:05Z", stripe_refund_id: BOUND,
+  last_error_code: null, resolved_by: null, resolved_at: null, settled_at: "2026-11-27T09:00:07Z", arm_account_slot: "location", arm_livemode: false,
+  arm_credential_fp: "0123456789abcdef", credential_changed: false, legacy: false, ...over,
+});
+/** The golden scenarios: every line key's refund, plus a payment with a BOUND request (the row the B2 span sits on). */
+const goldenPayments = () => [allRefunds(), pay({
+  payment_id: "00000000-0000-4000-8000-0000000000c2", payment_intent: "pi_test_notice_ui_2",
+  refunds: [ref({ refund_id: BOUND, kind: "bound", request_id: R1, names_request: true })], requests: [boundRequest()],
+})];
+/** MAIN's markup (776c03cb's RefundPanel, rendered by this file's builders): tests/fixtures/refund-panel-main-markup.json. */
+const MAIN_MARKUP = JSON.parse(readFileSync("tests/fixtures/refund-panel-main-markup.json", "utf8")) as { en: string; es: string; source: string };
 
 afterEach(() => {
   cleanup();
@@ -104,6 +120,12 @@ afterEach(() => {
 });
 
 describe("the refund panel's Customer email line [B2-18] [BB-3]", () => {
+  it.each(["en", "es"] as const)("[BB-3] [Fable F14b] %s: a summary WITHOUT `notices` renders MAIN's markup byte for byte (golden of 776c03cb's panel)", async (lang) => {
+    const { container } = await renderPanel(summary(goldenPayments()), lang);
+    expect(screen.queryAllByTestId("refund-notice-line")).toHaveLength(0);
+    expect(container.innerHTML).toBe(MAIN_MARKUP[lang]);
+  });
+
   it("[BB-3] a summary WITHOUT `notices`: no notice line, no coverage line; an ok block with no rows renders the same bytes", async () => {
     const { container } = await renderPanel(summary([allRefunds()]));
     expect(screen.getAllByTestId("refund-stripe-refund")).toHaveLength(LINES.length);
@@ -168,20 +190,32 @@ describe("the refund panel's Customer email line [B2-18] [BB-3]", () => {
   });
 
   it("[B2-18] a bound request carries the line of its own Stripe refund", async () => {
-    const bound = "re_test_line_bound";
+    const bound = BOUND;
     const s = summary([pay({
       refunds: [ref({ refund_id: bound, kind: "bound", request_id: R1, names_request: true })],
-      requests: [{
-        id: R1, status: "submitted", armed: true, amount_cents: 5000, reason_code: "customer_cancelled", trigger: "panel", requested_by: U,
-        requested_at: "2026-11-27T09:00:00Z", armed_at: "2026-11-27T09:00:05Z", releasable_at: "2026-11-28T09:00:05Z", stripe_refund_id: bound,
-        last_error_code: null, resolved_by: null, resolved_at: null, settled_at: "2026-11-27T09:00:07Z", arm_account_slot: "location", arm_livemode: false,
-        arm_credential_fp: "0123456789abcdef", credential_changed: false, legacy: false,
-      }],
+      requests: [boundRequest()],
     })], okNotices({ refunds: [{ refundId: bound, line: { key: "sent", at: SETTLED }, tell: false }] }));
     expect(s.payments[0]!.requests[0]!.view).toBe("bound");
     await renderPanel(s);
     const row = screen.getAllByTestId("refund-row").find((r) => r.getAttribute("data-view") === "bound")!;
     expect(row.querySelector('[data-testid="refund-notice-line"]')!.textContent).toBe(expectedText({ key: "sent", at: SETTLED }, "en"));
+  });
+
+  it("[FX-13] tell, then the refund fails: the read model drops the tell, and the panel no longer says 'Tell the customer'", async () => {
+    const { noticeSummaryFromRpc } = await import("@/lib/catering/refund-notices-read");
+    const rpcRow = (tell: boolean) => ({ quotes: [{ quote_id: Q, notices_on: true, coverage_gaps: 0, staff: [],
+      refunds: [{ refund_id: refundId("not_sent"), baseline: false, receipt_state: "suppressed", receipt_reason: "no_payer", send_not_before: null, settled_at: SETTLED, tell }] }] });
+    const viewOf = (tell: boolean): RefundSummaryNotices => {
+      const q = noticeSummaryFromRpc(rpcRow(tell)).get(Q)!;
+      return { status: "ok", noticesOn: q.noticesOn, coverageGaps: q.coverageGaps, refunds: q.refunds };
+    };
+    const tellWords = DICT.en["catering.refunds.notice.tell"]!;
+    await renderPanel(summary([pay({ refunds: [ref({ refund_id: refundId("not_sent") })] })], viewOf(true)));
+    expect(screen.getByTestId("refund-notice-line").textContent).toContain(tellWords);
+    cleanup();
+    // 0362's summary answers tell = false once the refund is failed / canceled (H2 fx13); the panel follows it
+    await renderPanel(summary([pay({ refunds: [ref({ refund_id: refundId("not_sent"), status: "failed" })] })], viewOf(false)));
+    expect(screen.getByTestId("refund-notice-line").textContent).not.toContain(tellWords);
   });
 
   it("[B2-18] every key the panel uses exists in en and es", () => {

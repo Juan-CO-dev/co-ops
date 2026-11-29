@@ -97,6 +97,18 @@ describe("the inventory page's Notices section [BB-3] [B2-18]", () => {
     for (const tag of ["<button", "<form", "<input", "<textarea", "<select"]) expect(out, tag).not.toContain(tag);
   });
 
+  it("[FX-7] [FX-4] the OFF / maintenance settle counts and the obsoleted-by-recovery count are shown", async () => {
+    vi.stubEnv("CATERING_REFUNDS", "1");
+    const c = await population();
+    await c.db.query(`update public.catering_refund_notice_control set off_settled_counts = '{"too_late:-": 2, "delivery_unknown:cutoff_reached": 1}'::jsonb`);
+    const out = renderToStaticMarkup(await CateringRefundsInventoryPage());
+    expect(out).toContain(html(EN["admin.cateringRefunds.notices.off_settled"]!));
+    const list = out.slice(out.indexOf('data-testid="inventory-notices-off-settled"'));
+    expect(list).toContain("delivery_unknown:cutoff_reached 1");
+    expect(list).toContain("too_late:- 2");
+    expect(out).toContain(html(EN["admin.cateringRefunds.notices.recovered"]!));
+  });
+
   it("[B2-18] notices recorded OFF: the section says OFF", async () => {
     vi.stubEnv("CATERING_REFUNDS", "1");
     const c = await population();

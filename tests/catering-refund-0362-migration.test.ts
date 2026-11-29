@@ -62,8 +62,8 @@ describe("0362 header and shape", () => {
     expect(code).not.toMatch(/\block table\b/i);
   });
 
-  it("creates the 42 functions of the B2 family (34 private + 8 worker) and nothing of 0359's", () => {
-    expect(functions.length).toBe(42);
+  it("creates the 43 functions of the B2 family (35 private + 8 worker; FX-12's baseline batch constant) and nothing of 0359's", () => {
+    expect(functions.length).toBe(43);
     expect(functions.every((f) => f.name.startsWith("catering_refund_notice") || f.name === "catering_refund_b2_ready")).toBe(true);
   });
 });
@@ -102,13 +102,22 @@ describe("b2_lock_order_census [AA3] [BB5] [O3-3]", () => {
     const first = statements(fn(n as string)).find((s) => LOCK.test(s))!;
     expect(first).toMatch(/from public\.catering_refund_notice_control x where x\.id for (update|share)/);
   });
-  it("the fan-out is called only with the control row held FOR UPDATE (scan in _begin, observe, set)", () => {
-    for (const caller of ["catering_refund_notice_begin", "catering_refund_notice_observe", "catering_refund_notices_set"]) {
+  it("the fan-out is called only with the control row held FOR UPDATE (scan in _begin, observe, set, the tells in _end [FX-6])", () => {
+    for (const caller of ["catering_refund_notice_begin", "catering_refund_notice_end", "catering_refund_notice_observe", "catering_refund_notices_set"]) {
       const b = unquote(fn(caller));
       expect(b.indexOf("for update")).toBeLessThan(b.indexOf("catering_refund_notice_fanout("));
     }
     const callers = functions.filter((f) => unquote(f.body).includes("catering_refund_notice_fanout(")).map((f) => f.name).sort();
-    expect(callers).toEqual(["catering_refund_notice_begin", "catering_refund_notice_observe", "catering_refund_notices_set"]);
+    expect(callers).toEqual(["catering_refund_notice_begin", "catering_refund_notice_end", "catering_refund_notice_observe", "catering_refund_notices_set"]);
+  });
+  it("[FX-6] _end: the control row FOR UPDATE, then the tells fan-out, BEFORE it releases any delivery-row lease", () => {
+    const b = fn("catering_refund_notice_end");
+    const ctl = b.indexOf("for update");
+    const fan = b.indexOf("catering_refund_notice_fanout('tells'");
+    const lease = b.indexOf("update public.catering_refund_notices d set lease_claim = null");
+    expect(ctl).toBeGreaterThan(-1);
+    expect(fan).toBeGreaterThan(ctl);
+    expect(lease).toBeGreaterThan(fan);
   });
   it("the fan-out: users FOR KEY SHARE, then payments FOR KEY SHARE, each ONE ordered statement, before its first INSERT", () => {
     const s = statements(fn("catering_refund_notice_fanout"));

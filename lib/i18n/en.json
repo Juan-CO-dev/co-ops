@@ -10843,6 +10843,8 @@
   "catering.refunds.notice.reason.refused": "our email service refused it",
   "catering.refunds.notice.reason.maybe_sent": "our email service did not confirm it",
   "catering.refunds.notice.reason.unauthorized": "that person can no longer receive refund notices",
+  "catering.refunds.notice.reason.currency": "the refund is not in US dollars, so we do not email it",
+  "catering.refunds.notice.reason.duplicate": "the same mailbox already gets this notice",
   "admin.cateringRefunds.notices.heading": "Notices (refund email)",
   "admin.cateringRefunds.notices.unavailable": "The refund email inventory could not be loaded.",
   "admin.cateringRefunds.notices.on": "Refund email is ON (since {when}).",
@@ -10866,6 +10868,8 @@
   "admin.cateringRefunds.notices.released": "Requests released (no refund made)",
   "admin.cateringRefunds.notices.never_sent": "Requests closed before sending",
   "admin.cateringRefunds.notices.rerender": "Rendered again in the last pass",
+  "admin.cateringRefunds.notices.recovered": "Staff notices not sent because the refund was back to succeeded (the receipt was true)",
+  "admin.cateringRefunds.notices.off_settled": "Settled while refund email was OFF or paused (by state and reason, all time)",
   "admin.cateringRefunds.notices.by_state": "By kind, state and reason",
   "admin.cateringRefunds.notices.none": "No notices yet.",
   "admin.cateringRefunds.notices.baseline": "Recorded before refund email was on (never emailed): {n}"

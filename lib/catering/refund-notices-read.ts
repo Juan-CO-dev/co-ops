@@ -77,6 +77,10 @@ export interface RefundNoticeInventory {
   lastPassCounts: Record<string, number> | null;
   lastObserveAt: string | null;
   lastObserveCounts: Record<string, number> | null;
+  /** [FX-7] `state:reason` -> count of rows the dated ends settled while notices were OFF or in maintenance (cumulative). */
+  offSettledCounts: Record<string, number>;
+  /** [FX-4] staff notices of a non-succeeded status back to succeeded before they were sent (not mailed: the receipt was true). */
+  reversalsObsoletedByRecovery: number;
   /** `kind:state:reason` -> count. */
   byKindState: Record<string, number>;
   baselineByKind: Record<string, number>;
@@ -115,6 +119,8 @@ export function noticeInventoryFromRpc(raw: unknown, env: Record<string, string 
     lastPassCounts: c.last_pass_counts ? counts(c.last_pass_counts) : null,
     lastObserveAt: str(c.last_observe_at),
     lastObserveCounts: c.last_observe_counts ? counts(c.last_observe_counts) : null,
+    offSettledCounts: counts(c.off_settled_counts),
+    reversalsObsoletedByRecovery: num(r.reversals_obsoleted_by_recovery),
     byKindState: counts(r.by_kind_state),
     baselineByKind: counts(r.baseline_by_kind),
     sightings: num(r.sightings),

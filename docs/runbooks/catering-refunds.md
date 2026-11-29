@@ -400,7 +400,10 @@ an OFF starts with every payment waiting (step 3).
   request. Beyond 120 days only an event or a staff press re-reads.
 - **A future test-data purge** (the 0193 pattern) must delete B1's rows (`catering_refund_observed`,
   `catering_refund_payment_state`) BEFORE the payment rows. B1's foreign keys are NO ACTION: a payment row B1 holds a
-  row for cannot be deleted first.
+  row for cannot be deleted first. **Lock the parents first** (refund B2 fix round, FX-1): in the purge's ONE
+  transaction, BEFORE any delete, take the purged users rows, then quote rows, then payment rows `FOR UPDATE` (each in
+  one statement, ascending id); then delete child-first. With 0362 applied, B2's control row comes before all of them
+  and B2's rows are deleted first (Part B2, section B2.12).
 
 Also stated: B1 never writes a table or column main reads for its own logic; the named audit appends (section intro)
 are aside.
@@ -485,8 +488,10 @@ cancel and no transport change: a send that was admitted just before OFF can sti
 **What still runs while OFF:** the dated ends only (a held receipt at 50 days, a scheduled receipt 72 hours after its
 hold, an undecided row at 72 hours, a "may have been sent" row at 23 hours: each ends at its fixed instant, with no
 email and no Stripe call). An answer from a send that had started before OFF is still recorded. The "Tell the
-customer" staff item of a receipt that ended while OFF is raised at the first pass after ON. The inventory counts the
-"may have been sent" rows while OFF. With `CATERING_REFUNDS_OBSERVE` unset the cron runs the same dated ends only.
+customer" staff item of a receipt that ended while OFF is raised at the first pass after ON (while ON, it is raised in
+the SAME pass that ended the receipt). The inventory counts the "may have been sent" rows while OFF, and keeps a running
+count, by state and reason, of every row the dated ends settled while OFF or paused ("Settled while refund email was OFF
+or paused"). With `CATERING_REFUNDS_OBSERVE` unset the cron runs the same dated ends only.
 
 **OFF and creates:** recording OFF stops NEW refund reservations at once (the create gate reads it), but a
 reservation already made can still be armed and sent to Stripe. Its refund is not emailed if Stripe creates it while
@@ -496,10 +501,15 @@ notices are OFF (it is baseline at the next ON), and is emailed normally if it i
 
 **B2 notifies on every refund status change it observes, plus every refund that ends failed or canceled; a refund that
 was briefly "needs action" or "pending" and came back to "succeeded" between two B2 passes may go unseen, and then
-the customer's receipt stays true.** B2 records the status it saw for every refund (in the same sweep pass that
-mirrored it, newest first) and compares the next status with that one, never a timestamp. Stripe's documents do not
-say that a `failed` or `canceled` refund never changes again (UNVERIFIED, section B2.11): any later sighting of a
-status other than `succeeded` after a receipt was decided raises the staff notice anyway.
+the customer's receipt stays true.** **A non-succeeded status that is back to succeeded before its staff notice is sent
+is not mailed (the receipt was true); it is counted on the inventory** ("Staff notices not sent because the refund was
+back to succeeded"). B2 records the status it saw for every refund (in the same sweep pass that mirrored it, newest
+first) and compares the next status with that one, never a timestamp. Stripe's documents do not say that a `failed` or
+`canceled` refund never changes again (UNVERIFIED, section B2.11): any later sighting of a status other than
+`succeeded` after a receipt was decided raises the staff notice anyway. **And the other way:** a refund whose receipt
+was withheld (it failed or was canceled first), or whose failure notice was sent, and that B2 later sees `succeeded`,
+raises a staff notice "Refund now succeeded" ("We did not email the customer that it succeeded."). The customer is never
+emailed about it (Juan Q1).
 
 ### B2.6 What each email says and to whom
 
@@ -512,6 +522,12 @@ status other than `succeeded` after a receipt was decided raises the staff notic
 | A refund in Stripe does not match an app request / A released refund appeared | the named request's issuer + the contact (the contact only when it names no request of this payment) | at once (duplicate, never-sent), or 24 h after first sight while still unmatched |
 | Refund failed / was canceled / needs action / is processing again | the bound or named request's issuer + the contact, else the contact | failed or canceled at any time; any other non-succeeded status after a receipt was decided |
 | Tell the customer about their refund | the same | a receipt that ended without being sent (or may have been sent) for a reason staff must act on |
+
+**Currency:** a customer receipt is only ever sent for a refund in US dollars. A refund in any other currency is not
+emailed to the customer (`currency_unsupported`) and staff get "Tell the customer"; staff mail prints such an amount as
+the whole number Stripe gives plus the code and "check Stripe" (for example `1500 EUR (check Stripe)`). **One mailbox
+once:** a notice reaches one mailbox once, even when an address moves from one recipient to another between their two
+decisions (the second is `obsolete` / "the same mailbox already gets this notice").
 
 "The contact" = the lead's assignee when they are authorized at the shop, else the oldest active catering manager with
 a membership there. Staff recipients follow 0358's rule exactly (a MoO needs a membership at the shop). Staff mail is
@@ -545,7 +561,7 @@ answer was lost: "may have been sent" after 23 hours (Resend keeps an idempotenc
 | 2 | CC (Juan's word) | 0363 to prod, stamped; the B3 PR merged (Part B3) | `parts_ready()` still false (notices OFF) |
 | 3 | Juan (env; CC sets on his word) | `EMAIL_FROM` (the verified domain); `EMAIL_FROM_TEAM`; **`CATERING_REFUND_REPLY_TO` = the ONE `refund@` address for both shops: CC confirms the exact address with Juan first; no address lives in the repo**; `CATERING_REFUND_EMAIL_ALLOWLIST` (an explicit list first, `*` later); `CATERING_REFUND_STAFF_EMAIL=1`; `PORTAL_MAGIC_LINK_ALLOWLIST`; `digest_delivery_mode = live` | each value's LENGTH (never the value); the inventory says "A reply-to address is set" |
 | 4 | Juan (live switch) | `CATERING_REFUNDS=1` | the panel shows; creates answer "not activated yet"; the notices cron answers `notices_not_recorded` |
-| 5 | CC (Juan's word) | `select public.catering_refund_notices_set(true);` | the baseline counts look like the mirror's refund count; running it again prints `unchanged` |
+| 5 | CC (Juan's word) | **First prove the provider key** with one NON-refund send from the same deployment (a staff password-reset or digest test to Juan's own address): a wrong or restricted key would make every first refund notice a definite refusal (`send_failed`, final). Then `select public.catering_refund_notices_set(true);` | the key proof was accepted; the baseline counts look like the mirror's refund count (one statement, however many refunds: it baselines in batches until none is left); running it again prints `unchanged` |
 | 6 | Juan | the first two notices passes on the inventory, and the next sweep heartbeat | last finished pass under 30 minutes old; zero "may have been sent"; the sweep heartbeat carries `notices_observed` |
 | 7 | anyone | **never create a production refund as proof**, never send a live test receipt | |
 
@@ -570,6 +586,12 @@ the panel and B2 in that deployment only; record OFF first. Nothing to drain.
 - A customer whose address or payer changes after the receipt was decided gets no receipt; staff are told at once.
 - `catering_refund_notices_installed()` checks every B2 function's body except its own (a self-check cannot pin
   itself) and the reserved switch's (the one Juan may flip).
+- An OFF / ON blip baselines what exists at the ON instant: a refund first seen before the blip that was still waiting
+  for its 24-hour "does not match a request" notice is baselined, not mailed (FX-12; the turn-on baseline itself is
+  complete, never capped).
+- A non-US-dollar refund is never receipted by email (staff tell the customer).
+- A staff notice whose recipient's address was handed to another recipient of the SAME notice before that one was
+  decided reaches the mailbox once; the second person is not mailed separately (they share the mailbox).
 - The notices pass and the sweep record a status B2 has seen; with `CATERING_REFUNDS` unset in a deployment, a
   "may have been sent" row reaches its 23-hour end only when B2 runs again there (the end instant is fixed; it is
   recorded late, never wrongly).
@@ -586,6 +608,21 @@ the panel and B2 in that deployment only; record OFF first. Nothing to drain.
 | Resend's definite refusals (B2-11) | resend.com/docs/api-reference/errors (sha256 `8113070f…`) | the 4xx codes `validation_error`, `invalid_idempotency_key`, `missing_api_key`, `restricted_api_key`, `invalid_parameter`, `missing_required_field`, … are a refusal on the FIRST attempt; `concurrent_idempotent_requests` (409), `rate_limit_exceeded` (429), `application_error` (500), `service_unavailable` (503), no id or a timeout are "uncertain"; "`invalid_idempotent_request`" (409) is a key conflict |
 | Resend's key window (the 23-hour cutoff) | resend.com/docs/dashboard/emails/idempotency-keys (`SCR/refundB23-docs/resend-idem.md`) | "Idempotency keys are kept in the system for **24 hours**." |
 | The 120-second bound (R-16) | vercel.com/docs/functions/configuring-functions/duration (sha256 `226f42ff…`) | "If a function runs for longer than its set maximum duration, Vercel will terminate it." |
+
+### B2.12 Purging test data or cleaning a fixture (owner, ONE transaction; never app code) [FX-1]
+
+1. `select 1 from public.catering_refund_notice_control where id for update;` (B2's control row FIRST).
+2. BEFORE ANY DELETE, the PARENT rows `FOR UPDATE`, each in ONE statement in ascending id: the purged users rows, then
+   their quote rows, then their payment rows (and, for a sim script that resets it, B1's observation row last).
+3. Disable the two named update guards (`catering_refund_notices_guard_upd`, `catering_refund_notice_occurrences_guard_upd`),
+   delete B2's delivery rows, then occurrence rows, by the purged payments' ids, enable the guards, and require
+   `catering_refund_notices_installed()` true (else RAISE: nothing is deleted).
+4. Then B1's rows (mirror, state, requests) and main's rows (payments, quotes, ..., users) by id, child-first. A purge
+   migration also asserts its counts against a literal manifest.
+
+Why the parents first: B1's reads (payment, then state, then mirror) and its reserve (users, then payments) then wait at
+their FIRST lock instead of meeting the delete in the middle (a deadlock). Proven on the sim
+(`scripts/sim/refund-0362-lock-check.mjs` L18-L20, both orders).
 
 ## Law-book text
 

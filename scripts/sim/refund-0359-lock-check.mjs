@@ -203,9 +203,19 @@ export const OPEN_NOTICES_SQL = `begin;
     end if;
   end $chk$;
   commit;`;
-/** 0362's ONE cleanup order (its header, BB5) for any B2 row on the fixture's payments. */
-const B2_CLEANUP = P => `select 1 from public.catering_refund_notice_control where id for update;
-    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+/**
+ * [FX-1] 0362's ONE cleanup order (its header, BB5): the control row FIRST (stage 0362), then the fixture's PARENT rows
+ * FOR UPDATE in ascending id BEFORE any delete (users -> quotes -> payments -> the observation row this script resets),
+ * then B2's rows (guards off / on, installed() true), then B1's and main's rows child-first. Holding the parents first is
+ * what keeps B1's F5 / F6 (payment NKU -> state -> mirror), F8 (users SH -> payments NKU) and F13 / F17 (observation ->
+ * state) from meeting the cleanup in the middle: each waits at its FIRST lock.
+ */
+const PARENT_LOCKS = (f, P) => `select 1 from public.users where id in (${q(f.owner)}) order by id for update;
+    select 1 from public.catering_quotes where id in (${f.q.map(q).join(',')}) order by id for update;
+    select 1 from public.catering_payments where id = any(${P}) order by id for update;
+    select 1 from public.catering_refund_observation where id for update;`;
+const B2_CONTROL = 'select 1 from public.catering_refund_notice_control where id for update;';
+const B2_CLEANUP = P => `alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
     alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
     delete from public.catering_refund_notices where payment_id = any(${P});
     delete from public.catering_refund_notice_occurrences where payment_id = any(${P});
@@ -240,6 +250,8 @@ const RESTORE_OBSERVATION = `update public.catering_refund_observation set trans
 export function cleanupSQL(f, stage = '0359') {
   const P = pArr(f);
   return `begin;
+    ${stage === '0362' ? B2_CONTROL : ''}
+    ${PARENT_LOCKS(f, P)}
     ${stage === '0362' ? B2_CLEANUP(P) : ''}
     delete from public.catering_refund_observed where payment_id = any(${P});
     delete from public.catering_refund_payment_state where payment_id = any(${P});

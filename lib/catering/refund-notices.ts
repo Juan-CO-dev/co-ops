@@ -103,6 +103,12 @@ export interface NoticeCounts {
   noCall: number;
   rerender: number;
   readIncomplete: number;
+  /** [FX-10] reads that THREW (counted in readIncomplete too). */
+  readThrew: number;
+  /** [FX-10] rows whose work threw (the pass went on). */
+  rowErrors: number;
+  /** [Fable F16] rows with no amount (skipped, never rendered as $0.00). */
+  noAmount: number;
   skippedForTime: number;
   notConfigured: number;
   claimLost: number;
@@ -136,17 +142,18 @@ async function rpc<T>(sb: ServiceClient, fn: string, args: Record<string, unknow
   return data as T;
 }
 
-function render(row: NoticeRow, ctx: { replyTo: string | null; origin: string | null }): Rendered {
+/** The row's amount is known (Fable F16: a row without one is skipped, never rendered as $0.00). */
+function render(row: NoticeRow & { amount_cents: number }, ctx: { replyTo: string | null; origin: string | null }): Rendered {
   if (row.kind === "customer_receipt") {
-    return renderCustomerReceipt({ tenantName: TENANT_NAME, greeting: row.greeting, amountCents: row.amount_cents ?? 0, eventDate: row.event_date,
-      shopName: row.shop_name, hasReplyTo: ctx.replyTo !== null });
+    return renderCustomerReceipt({ tenantName: TENANT_NAME, greeting: row.greeting, amountCents: row.amount_cents, currency: row.currency,
+      eventDate: row.event_date, shopName: row.shop_name, hasReplyTo: ctx.replyTo !== null });
   }
   if (row.kind === "customer_reversal") {
-    return renderCustomerReversal({ tenantName: TENANT_NAME, greeting: row.greeting, amountCents: row.amount_cents ?? 0, shopName: row.shop_name });
+    return renderCustomerReversal({ tenantName: TENANT_NAME, greeting: row.greeting, amountCents: row.amount_cents, currency: row.currency, shopName: row.shop_name });
   }
   const [, sentence] = (row.sentence_key ?? "").split(":");
   return renderStaffNotice({
-    kind: row.kind, language: row.language === "es" ? "es" : "en", amountCents: row.amount_cents ?? 0, orderCode: row.order_code,
+    kind: row.kind, language: row.language === "es" ? "es" : "en", amountCents: row.amount_cents, currency: row.currency, orderCode: row.order_code,
     eventDate: row.event_date, shopName: row.shop_name, link: staffQuoteLink(ctx.origin, row.quote_id), releasableAt: row.releasable_at,
     who: row.resolver_name, unmatchedCase: row.unmatched_case, statusWord: row.status_word,
     receiptSentence: (sentence as ReceiptSentence | undefined) ?? null, tellGroup: row.tell_group,
@@ -189,7 +196,7 @@ export async function runRefundNotices(sb: ServiceClient, opts: RunNoticesOption
   const waitMs = opts.waitMs ?? 15_000;
   const counts: NoticeCounts = {
     claimed: false, reason: null, leased: 0, decided: 0, moved: 0, admitted: 0, accepted: 0, refused: 0, conflict: 0, uncertain: 0,
-    noCall: 0, rerender: 0, readIncomplete: 0, skippedForTime: 0, notConfigured: 0, claimLost: 0, notices_off: 0, settled: {}, passEndStamped: false,
+    noCall: 0, rerender: 0, readIncomplete: 0, readThrew: 0, rowErrors: 0, noAmount: 0, skippedForTime: 0, notConfigured: 0, claimLost: 0, notices_off: 0, settled: {}, passEndStamped: false,
   };
   const b = await rpc<{ claimed: boolean; reason?: string; claim_id?: string; rows?: NoticeRow[]; settled?: Record<string, number>;
     counts?: { ends?: Record<string, number> } }>(sb, "catering_refund_notice_begin", { p_limit: opts.limit ?? 50, p_maintenance: opts.maintenance ?? false });
@@ -209,53 +216,60 @@ export async function runRefundNotices(sb: ServiceClient, opts: RunNoticesOption
 
   // Staff rows first (no Stripe read), then customer rows, one payment at a time.
   const ordered = [...rows].sort((x, y) => Number(isCustomerKind(x.kind)) - Number(isCustomerKind(y.kind)) || x.payment_id.localeCompare(y.payment_id));
-  for (const leased of ordered) {
+
+  /** ONE leased row. A throw inside is that row's alone [FX-10]: the caller counts it and goes on to the next row. */
+  const oneRow = async (leased: NoticeRow): Promise<void> => {
     let row = leased;
-    if (left() < MIN_LEFT_MS) { counts.skippedForTime++; continue; }
+    if (left() < MIN_LEFT_MS) { counts.skippedForTime++; return; }
     // ── an undecided row: decide on the exact address the row carries ──
     if (!row.decided && (row.state === "new" || row.state === "deferred")) {
       const d = await rpc<{ result: string; state?: string }>(sb, "catering_refund_notice_decide", {
         p_notice: row.notice_id, p_claim: claim, p_evaluated_fp: row.address_fp, p_evaluated_principal: row.principal,
         p_env_outcome: envGate(row, env, row.address),
       });
-      if (d.result === "recipient_moved") { counts.moved++; continue; }
-      if (d.result === "claim_lost") { counts.claimLost++; continue; }
-      if (d.result === "notices_off") { counts.notices_off++; continue; }
-      if (d.result !== "decided") continue;
+      if (d.result === "recipient_moved") { counts.moved++; return; }
+      if (d.result === "claim_lost") { counts.claimLost++; return; }
+      if (d.result === "notices_off") { counts.notices_off++; return; }
+      if (d.result !== "decided") return;
       counts.decided++;
       // a staff row decided deliverable is sent in the same pass (no hold); a receipt waits for its hold. `_decide`
       // froze EXACTLY the address this row carries (the fingerprint matched), so the row is the decided one.
-      if (d.state !== "scheduled" || isCustomerKind(row.kind)) continue;
+      if (d.state !== "scheduled" || isCustomerKind(row.kind)) return;
       row = { ...row, state: "scheduled", decided: true };
     }
-    if (!["scheduled", "deferred", "possibly_sent"].includes(row.state)) continue;
+    if (!["scheduled", "deferred", "possibly_sent"].includes(row.state)) return;
     const retry = row.state === "possibly_sent";
     const from = isCustomerKind(row.kind) ? emailFrom : (teamFrom() ?? emailFrom);
-    if (!pfp || !from) { counts.notConfigured++; continue; }
-    if (left() < MIN_LEFT_MS) { counts.skippedForTime++; continue; }
+    if (!pfp || !from) { counts.notConfigured++; return; }
+    // [Fable F16] an amount is frozen NOT NULL from the mirror; a row without one is never rendered as $0.00
+    if (typeof row.amount_cents !== "number" || !Number.isFinite(row.amount_cents)) { counts.noAmount++; return; }
+    const priced = row as NoticeRow & { amount_cents: number };
+    if (left() < MIN_LEFT_MS) { counts.skippedForTime++; return; }
 
     // ── a receipt: a COMPLETE B1 read first, every attempt [Y2] ──
     let token: string | null = null;
     if (isCustomerKind(row.kind)) {
-      const r = await read(sb, row.payment_id, { deadlineMs: Date.now() + Math.min(READ_BUDGET_MS, left() - MIN_LEFT_MS / 2) });
-      if (r.result !== "complete" || !r.readToken) {
+      // [FX-10] a THROWN read (an F5 / F6 error) is a read that did not end complete: D7 on a first attempt, a skip on a retry
+      const r = await read(sb, row.payment_id, { deadlineMs: Date.now() + Math.min(READ_BUDGET_MS, left() - MIN_LEFT_MS / 2) })
+        .catch(() => { counts.readThrew++; return null; });
+      if (!r || r.result !== "complete" || !r.readToken) {
         counts.readIncomplete++;
         if (!retry) await rpc(sb, "catering_refund_notice_decide", { p_notice: row.notice_id, p_claim: claim, p_evaluated_fp: null, p_evaluated_principal: null, p_env_outcome: "read_incomplete" });
-        continue;
+        return;
       }
       token = r.readToken;
-      if (left() < MIN_LEFT_MS) { counts.skippedForTime++; continue; }
+      if (left() < MIN_LEFT_MS) { counts.skippedForTime++; return; }
     }
 
     // ── the envelope: a retry sends the FROZEN one unchanged; a first attempt renders from the row [AA4] ──
     const rowReplyTo = isCustomerKind(row.kind) ? replyTo : null;
     let envelope: Envelope;
     if (retry) {
-      if (!row.envelope) continue;
+      if (!row.envelope) return;
       envelope = row.envelope;
     } else {
-      if (!row.address) continue;
-      const m = render(row, { replyTo: rowReplyTo, origin });
+      if (!row.address) return;
+      const m = render(priced, { replyTo: rowReplyTo, origin });
       envelope = { to: row.address, from, reply_to: rowReplyTo, subject: m.subject, html: m.html, text: m.text };
     }
     const io = await rpc<{ result: string; idempotency_key?: string; attempt?: number; envelope?: Envelope }>(sb, "catering_refund_notice_begin_io", {
@@ -263,9 +277,9 @@ export async function runRefundNotices(sb: ServiceClient, opts: RunNoticesOption
       p_to: retry ? row.sent_to : row.address, p_envelope: envelope, p_from: from, p_reply_to: rowReplyTo, p_provider_fp: pfp,
       p_sentence_key: row.kind === "staff_reversal" ? row.sentence_key : null,
     });
-    if (io.result === "rerender") { counts.rerender++; continue; }
-    if (io.result === "no_call") { counts.noCall++; continue; }
-    if (io.result !== "go" || !io.idempotency_key) continue;
+    if (io.result === "rerender") { counts.rerender++; return; }
+    if (io.result === "no_call") { counts.noCall++; return; }
+    if (io.result !== "go" || !io.idempotency_key) return;
     counts.admitted++;
     const sent = io.envelope ?? envelope;
     const answer = await withWaitLimit(send({
@@ -274,12 +288,13 @@ export async function runRefundNotices(sb: ServiceClient, opts: RunNoticesOption
     }), waitMs).catch(() => null);
     const outcome = answer === "timeout" ? "uncertain" : refundSettleOutcome(answer);
     counts[outcome === "accepted" ? "accepted" : outcome === "refused" ? "refused" : outcome === "conflict" ? "conflict" : "uncertain"]++;
-    const errorCode = answer && answer !== "timeout" && "code" in answer ? answer.code ?? null : null;
+    const rawCode = answer && answer !== "timeout" && "code" in answer ? answer.code ?? null : null;
+    // [Fable F17] the provider's code is pattern-checked BEFORE it reaches the settle argument AND the audit row
+    const errorCode = rawCode && /^[a-z0-9_]{1,60}$/.test(rawCode) ? rawCode : rawCode ? "unrecognised" : null;
     const messageId = answer && answer !== "timeout" && "id" in answer ? answer.id : null;
     if (outcome !== "uncertain") {
       await rpc(sb, "catering_refund_notice_settle", {
-        p_notice: row.notice_id, p_claim: claim, p_outcome: outcome, p_message_id: messageId,
-        p_error_code: errorCode && /^[a-z0-9_]{1,60}$/.test(errorCode) ? errorCode : null,
+        p_notice: row.notice_id, p_claim: claim, p_outcome: outcome, p_message_id: messageId, p_error_code: errorCode,
       });
     }
     await audit({
@@ -288,12 +303,28 @@ export async function runRefundNotices(sb: ServiceClient, opts: RunNoticesOption
       metadata: { kind: row.kind, attempt: io.attempt ?? null, outcome, error_code: errorCode, payment_id: row.payment_id, refund_id: row.refund_id, request_id: row.request_id },
       ipAddress: null, userAgent: null,
     });
-  }
+  };
 
-  const end = await rpc<{ result?: string }>(sb, "catering_refund_notice_end", {
-    p_claim: claim,
-    p_counts: { leased: counts.leased, decided: counts.decided, admitted: counts.admitted, accepted: counts.accepted, rerender: counts.rerender, uncertain: counts.uncertain },
-  }).catch(() => null);
-  counts.passEndStamped = end?.result === "ended";
+  let unavailable: NoticesUnavailableError | null = null;
+  try {
+    for (const leased of ordered) {
+      try {
+        await oneRow(leased);
+      } catch (e) {
+        // [FX-10] one row's failure never aborts the pass: the next rows are still worked and `_end` still runs
+        counts.rowErrors++;
+        if (e instanceof NoticesUnavailableError) { unavailable = e; break; }
+      }
+    }
+  } finally {
+    // [FX-10] the pass end ALWAYS runs: it stamps the pass, releases the leases and derives the tells [FX-6]
+    const end = await rpc<{ result?: string }>(sb, "catering_refund_notice_end", {
+      p_claim: claim,
+      p_counts: { leased: counts.leased, decided: counts.decided, admitted: counts.admitted, accepted: counts.accepted, rerender: counts.rerender,
+        uncertain: counts.uncertain, row_errors: counts.rowErrors },
+    }).catch(() => null);
+    counts.passEndStamped = end?.result === "ended";
+  }
+  if (unavailable) throw unavailable;
   return counts;
 }

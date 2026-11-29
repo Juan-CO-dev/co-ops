@@ -282,6 +282,17 @@ describe("no observe when the sweep did not run a claimed pass [AA2]", () => {
     expect(observes(c)).toHaveLength(0);
     expect(heartbeats().map((b) => [b.action, b.metadata])).toEqual([["cron.failure", { job: "catering-refund-sweep", error: "sweep_failed" }]]);
   });
+
+  for (const refunds of ["", "1"]) {
+    it(`[FX-11] the service-client factory throws (CATERING_REFUNDS=${JSON.stringify(refunds)}): 500 sweep_failed + ONE cron.failure, exactly as main`, async () => {
+      vi.stubEnv("CATERING_REFUNDS", refunds);
+      h.factory.mockImplementation(() => { throw new Error("synthetic: SUPABASE_SERVICE_ROLE_KEY missing"); });
+      const res = await tick();
+      expect([res.status, ((await res.json()) as { code?: string }).code]).toEqual([500, "sweep_failed"]);
+      expect(heartbeats().map((b) => [b.action, b.metadata])).toEqual([["cron.failure", { job: "catering-refund-sweep", error: "sweep_failed" }]]);
+      expect(h.factory).toHaveBeenCalledTimes(1);
+    });
+  }
 });
 
 describe("the route still imports no mail module [B2-24]", () => {

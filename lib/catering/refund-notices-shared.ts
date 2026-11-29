@@ -43,8 +43,10 @@ export const REFUND_NOTICE_TERMINAL: readonly RefundNoticeState[] = [
 export const REFUND_NOTICE_REASONS = {
   suppressed: ["email_off", "allowlist_closed", "not_allowlisted", "portal_allowlist", "staff_email_off", "no_payer", "payer_mismatch",
     "shop_mismatch", "no_live_revision", "no_address", "customer_inactive", "recipient_changed", "refund_changed", "payment_ineligible",
-    "recipient_unauthorized"],
+    "recipient_unauthorized", "currency_unsupported"],
   withheld: ["refund_failed", "refund_canceled"],
+  /** [FX-2] a staff row whose address another delivery of the SAME occurrence already froze (otherwise no reason). */
+  obsolete: ["duplicate_destination"],
   timeout: ["evaluation_timeout", "held_too_long"],
   delivery_unknown: ["cutoff_reached", "withdrawn_after_attempt", "provider_context_changed", "envelope_changed", "key_conflict"],
 } as const;
@@ -97,7 +99,7 @@ export function refundNoticeTells(state: string, reason: string | null): boolean
   switch (state) {
     case "suppressed":
       return ["no_payer", "payer_mismatch", "shop_mismatch", "no_live_revision", "no_address", "customer_inactive",
-        "recipient_changed", "refund_changed", "payment_ineligible"].includes(reason ?? "");
+        "recipient_changed", "refund_changed", "payment_ineligible", "currency_unsupported"].includes(reason ?? "");
     case "timeout": case "too_late": case "send_failed": case "delivery_unknown":
       return true;
     default:
@@ -109,19 +111,22 @@ export function refundNoticeTells(state: string, reason: string | null): boolean
  * The words staff see for a terminal (panel, staff mail): one closed group per row of 2.3b. Each group has an en + es
  * key `catering.refunds.notice.reason.<group>`.
  */
-export type RefundNoticeReasonGroup =
-  | "sent" | "not_on" | "who" | "changed" | "refund_failed" | "refund_canceled" | "not_shown" | "nobody" | "checked_in_time"
-  | "too_late" | "refused" | "maybe_sent" | "unauthorized";
+export const REFUND_NOTICE_REASON_GROUPS = [
+  "sent", "not_on", "who", "changed", "refund_failed", "refund_canceled", "not_shown", "nobody", "checked_in_time",
+  "too_late", "refused", "maybe_sent", "unauthorized", "currency", "duplicate",
+] as const;
+export type RefundNoticeReasonGroup = (typeof REFUND_NOTICE_REASON_GROUPS)[number];
 export function refundNoticeReasonGroup(state: string, reason: string | null): RefundNoticeReasonGroup | null {
   if (state === "accepted") return "sent";
   if (state === "suppressed") {
     if (["email_off", "allowlist_closed", "not_allowlisted", "portal_allowlist", "staff_email_off"].includes(reason ?? "")) return "not_on";
     if (["recipient_changed", "refund_changed", "payment_ineligible"].includes(reason ?? "")) return "changed";
     if (reason === "recipient_unauthorized") return "unauthorized";
+    if (reason === "currency_unsupported") return "currency";
     return "who";
   }
   if (state === "withheld") return reason === "refund_canceled" ? "refund_canceled" : "refund_failed";
-  if (state === "obsolete") return "not_shown";
+  if (state === "obsolete") return reason === "duplicate_destination" ? "duplicate" : "not_shown";
   if (state === "no_recipient") return "nobody";
   if (state === "timeout") return "checked_in_time";
   if (state === "too_late") return "too_late";
@@ -142,12 +147,22 @@ export function refundNoticeDelivery(input: { allowlist: string | undefined; por
   try {
     const list = input.allowlist?.trim() ?? "";
     if (list === "" || !input.email) return "allowlist_closed";
+    if (!refundAllowlistValid(list)) return "allowlist_closed";
     if (!allowlistMatches(list, input.email)) return "not_allowlisted";
     if (!allowlistMatches(input.portalAllowlist, input.email)) return "portal_allowlist";
     return "open";
   } catch {
     return "allowlist_closed";
   }
+}
+/**
+ * [FX-8] EVERY entry of the refund allowlist is `*` or an address (empty pieces between commas are ignored); any other
+ * token makes the whole list malformed, and a malformed list is `allowlist_closed`, never open (a valid matching entry
+ * beside a malformed one does not open the gate).
+ */
+export function refundAllowlistValid(list: string): boolean {
+  const entries = list.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x !== "");
+  return entries.length > 0 && entries.every((x) => x === "*" || (x.length <= 254 && ADDRESS.test(x)));
 }
 export type RefundStaffGate = "open" | "staff_email_off";
 export function refundStaffDelivery(input: { staffSwitch: string | undefined }): RefundStaffGate {

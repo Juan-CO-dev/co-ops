@@ -177,7 +177,9 @@ describe("staff notices: every kind in en and es [B2-15] [Y6]", () => {
     }
     for (const s of ["too_late", "send_failed"]) if (refundNoticeTells(s, null)) tellGroups.add(refundNoticeReasonGroup(s, null)!);
     tellGroups.delete("maybe_sent");
-    expect([...tellGroups].sort()).toEqual(["changed", "checked_in_time", "refused", "too_late", "who"]);
+    expect([...tellGroups].sort()).toEqual(["changed", "checked_in_time", "currency", "refused", "too_late", "who"]);
+    // [GLM p7 R2] the words are TOTAL over every group a tell can carry (never the `who` fallback for another reason)
+    for (const lang of LANGS) for (const g of tellGroups) expect([lang, g, g in TELL_REASON_WORDS[lang]]).toEqual([lang, g, true]);
     for (const lang of LANGS) {
       for (const g of tellGroups) {
         const words = TELL_REASON_WORDS[lang][g as keyof (typeof TELL_REASON_WORDS)["en"]];
@@ -198,6 +200,45 @@ describe("staff notices: every kind in en and es [B2-15] [Y6]", () => {
     expect(r.subject).toBe("About your refund / Sobre tu reembolso — Synthetic Subs");
     expect(r.text.indexOf("Hi Pat")).toBeLessThan(r.text.indexOf("Hola, Pat"));
     for (const s of all(r)) expect(s).not.toMatch(/http|re_/);
+  });
+});
+
+describe("[FX-3] amounts in their own currency; [FX-5] 'now succeeded'; [Fable F16] date and time", () => {
+  it.each([["eur", 1500, "1500 EUR"], ["jpy", 1500, "1500 JPY"]] as const)("[FX-3] %s: both renderers print the minor-unit integer + the code + check Stripe (no symbol, no decimal guess)", (cur, cents, words) => {
+    for (const lang of LANGS) {
+      const check = lang === "en" ? "(check Stripe)" : "(revísalo en Stripe)";
+      const st = keep(staff("staff_dashboard_refund", lang, { amountCents: cents, currency: cur }));
+      expect(st.subject).toContain(`${words} ${check}`);
+      expect(st.text).not.toMatch(/[$€¥]|15\.00|15,00/);
+      const rc = keep(receipt({ amountCents: cents, currency: cur }));
+      expect(rc.text).toContain(`${words} (check Stripe)`);
+      expect(rc.text).toContain(`${words} (revísalo en Stripe)`);
+      expect(rc.text).not.toMatch(/[$€¥]|15\.00|15,00/);
+      const rv = keep(renderCustomerReversal({ tenantName: "Synthetic Subs", greeting: "Pat", amountCents: cents, currency: cur, shopName: "Shop S1" }));
+      expect(rv.text).toContain(words);
+    }
+  });
+  it("[FX-3] usd (or no currency recorded) keeps the house dollar format, byte for byte", () => {
+    for (const lang of LANGS) {
+      expect(keep(staff("staff_dashboard_refund", lang, { currency: "usd" })).text).toBe(keep(staff("staff_dashboard_refund", lang, { currency: undefined })).text);
+      expect(keep(staff("staff_dashboard_refund", lang, { currency: "usd" })).subject).toContain(formatCents(4_200, lang));
+      expect(keep(receipt({ currency: "usd" })).text).toBe(keep(receipt()).text);
+    }
+  });
+  it("[FX-5] a refund seen succeeded after it was withheld / reported failed: 'now succeeded; we did not email the customer'", () => {
+    const en_ = keep(staff("staff_reversal", "en", { statusWord: "succeeded", receiptSentence: "r_not_sent" }));
+    expect(en_.subject).toBe(`Refund now succeeded — ${formatCents(4_200, "en")}, EZ-SYN-1`);
+    expect(en_.text).toContain(RECEIPT_SENTENCES.en.r_not_sent);
+    expect(en_.text).toContain("We did not email the customer that it succeeded. Open it in Stripe and tell the customer.");
+    const es_ = keep(staff("staff_reversal", "es", { statusWord: "succeeded", receiptSentence: "r_sent" }));
+    expect(es_.subject).toBe(`Reembolso ahora se completó — ${formatCents(4_200, "es")}, EZ-SYN-1`);
+    expect(es_.text).toContain("No le enviamos al cliente ningún correo de que se completó.");
+  });
+  it("[Fable F16] the unconfirmed notice prints the release DATE and time (an instant a day ahead)", () => {
+    for (const lang of LANGS) {
+      const r = keep(staff("staff_unconfirmed", lang, { releasableAt: "2026-11-30T15:00:00Z" }));
+      expect(r.text).toMatch(lang === "en" ? /Nov 30, 10:00\sAM/ : /30 de nov, 10:00/);
+    }
   });
 });
 

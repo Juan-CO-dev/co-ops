@@ -107,6 +107,54 @@ describe("notices_route_off (BB-3): the switches before anything else", () => {
   });
 });
 
+describe("[FX-10] one row's failure never aborts the pass", () => {
+  /** Two payments, each with a receipt past its hold (decided in a first pass). */
+  async function twoDue() {
+    const c = await setup();
+    const p2 = await c.s.w.pay(c.s.q, "balance", 9000, { customer: c.s.cust }); c.s.payments.set(p2.id, p2);
+    await N.mirror(c.db, c.s, c.s.p, [N.refund(c.s.p, 500)]);
+    await N.mirror(c.db, c.s, p2, [N.refund(p2, 400)]);
+    await N.observe(c.db);
+    h.send.mockImplementation(provider().fn);
+    await tick(); // decide both receipts; send the two staff notices
+    await N.elapse2(c.db, "32 minutes"); await keepAlive(c.db);
+    h.audit.mockClear();
+    return { c, p2 };
+  }
+
+  it("[FX-10] one payment's pre-send read THROWS: D7 on that receipt, the OTHER payment is still sent, and _end runs", async () => {
+    const { c, p2 } = await twoDue();
+    const ok = kitRead(c.db, c.s.stripe, c.s.payments);
+    h.read.mockImplementation(async (sb: unknown, paymentId: string) => {
+      if (paymentId === c.s.p.id) throw new Error("synthetic: F5 refused (catering_refund_read_begin: XX000)");
+      return ok(sb, paymentId);
+    });
+    const p = provider();
+    h.send.mockImplementation(p.fn);
+    const counts = await runRefundNotices(h.sb as never, { deadlineMs: Date.now() + 100_000, env: ENV, read: h.read as never });
+    expect([counts.readThrew, counts.readIncomplete, counts.admitted, counts.accepted, counts.passEndStamped]).toEqual([1, 1, 1, 1, true]);
+    const r1 = (await N.deliveries(c.db, "kind = 'customer_receipt' and payment_id = $1", [c.s.p.id]))[0]!;
+    const r2 = (await N.deliveries(c.db, "kind = 'customer_receipt' and payment_id = $1", [p2.id]))[0]!;
+    expect([r1.state, r1.evaluations, r2.state]).toEqual(["deferred", 1, "accepted"]);
+    expect((await N.deliveries(c.db, "lease_claim is not null")).length).toBe(0); // _end released every lease
+  });
+
+  it("[FX-10] a row whose RPC throws: counted, the pass goes on, _end runs, and the heartbeat is a failure (never a silent success)", async () => {
+    const { c, p2 } = await twoDue();
+    h.read.mockImplementation(kitRead(c.db, c.s.stripe, c.s.payments));
+    const failFor = (await N.deliveries(c.db, "kind = 'customer_receipt' and payment_id = $1", [c.s.p.id]))[0]!.id;
+    h.sb = refundClient(c.db, { rpc: { catering_refund_notice_begin_io: (args) => (args.p_notice === failFor ? { data: null, error: { code: "XX000", message: "synthetic" } } : undefined) } });
+    const p = provider();
+    h.send.mockImplementation(p.fn);
+    const res = await tick();
+    const body = (await res.json()) as { ok?: boolean; error?: string; counts?: Record<string, unknown> };
+    expect([res.status, body.ok, body.error, body.counts?.row_errors, body.counts?.pass_end_stamped]).toEqual([200, false, "row_errors", 1, true]);
+    expect((await N.deliveries(c.db, "kind = 'customer_receipt' and payment_id = $1", [p2.id]))[0]!.state).toBe("accepted");
+    const beats = h.audit.mock.calls.map(([a]) => a).filter((a) => a.action === "cron.success" || a.action === "cron.failure");
+    expect(beats.map((b) => [b.action, b.metadata?.error])).toEqual([["cron.failure", "row_errors"]]);
+  });
+});
+
 describe("a pass through the real SQL", () => {
   it("notices recorded OFF: { skipped: notices_not_recorded }, nothing sent", async () => {
     await setup({ on: false });

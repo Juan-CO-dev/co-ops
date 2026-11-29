@@ -439,6 +439,12 @@ export function RefundPanel({
     );
   };
 
+  /** [Fable F14b] the wrapper only when there IS a line: with no notices block the markup is main's, byte for byte. */
+  const noticeSpan = (refundId: string | null) => {
+    const line = noticeLine(refundId);
+    return line ? <span className="text-xs">{line}</span> : null;
+  };
+
   const refundLine = (p: RefundPaymentView, f: RefundStripeRefundView) =>
     p.known
       ? t("catering.refunds.refund.line", { refund: f.refundId, amount: money(f.amountCents), status: stripeStatus(f.status), date: f.createdAt ? when(f.createdAt) : "" })
@@ -628,7 +634,7 @@ export function RefundPanel({
             {r.resolvedBy && r.resolvedAt && ` ${t("catering.refunds.view.attached_by", { name: r.resolvedByName ?? t("catering.refunds.someone"), date: when(r.resolvedAt) })}`}
           </span>
         )}
-        {r.view === "bound" && <span className="text-xs">{noticeLine(r.stripeRefundId)}</span>}
+        {r.view === "bound" && noticeSpan(r.stripeRefundId)}
         {r.view === "released" && (
           <span className="text-xs text-co-text">
             {t("catering.refunds.view.released", { name: r.resolvedByName ?? t("catering.refunds.someone"), date: r.resolvedAt ? when(r.resolvedAt) : "" })}

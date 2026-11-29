@@ -32,7 +32,7 @@ function heartbeat(c: NoticeCounts) {
     job: JOB, leased: c.leased, decided: c.decided, moved: c.moved, admitted: c.admitted, accepted: c.accepted, refused: c.refused,
     conflict: c.conflict, uncertain: c.uncertain, no_call: c.noCall, rerender: c.rerender, read_incomplete: c.readIncomplete,
     skipped_for_time: c.skippedForTime, not_configured: c.notConfigured, claim_lost: c.claimLost, notices_off: c.notices_off,
-    settled: c.settled, pass_end_stamped: c.passEndStamped,
+    settled: c.settled, pass_end_stamped: c.passEndStamped, row_errors: c.rowErrors, read_threw: c.readThrew, no_amount: c.noAmount,
   };
 }
 
@@ -67,6 +67,12 @@ export async function GET(req: NextRequest) {
     await audit({ actorId: null, actorRole: null, action: "cron.failure", resourceTable: "cron", resourceId: null,
       metadata: { ...metadata, error: "pass_end_not_stamped" }, ipAddress: null, userAgent: null });
     return jsonOk({ ok: false, error: "pass_end_not_stamped", counts: metadata });
+  }
+  if (counts.rowErrors > 0) {
+    // [FX-10] the pass went on past a row that threw and ended normally; it is still reported, never read as a success
+    await audit({ actorId: null, actorRole: null, action: "cron.failure", resourceTable: "cron", resourceId: null,
+      metadata: { ...metadata, error: "row_errors" }, ipAddress: null, userAgent: null });
+    return jsonOk({ ok: false, error: "row_errors", counts: metadata });
   }
   await audit({ actorId: null, actorRole: null, action: "cron.success", resourceTable: "cron", resourceId: null, metadata, ipAddress: null, userAgent: null });
   return jsonOk({ ok: true, counts: metadata });

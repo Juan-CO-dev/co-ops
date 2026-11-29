@@ -36,6 +36,18 @@ describe("the Part B2 runbook section", () => {
     expect(flat).toContain("B2 notifies on every refund status change it observes, plus every refund that ends failed or canceled; a refund that was briefly \"needs action\" or \"pending\" and came back to \"succeeded\" between two B2 passes may go unseen, and then the customer's receipt stays true.");
     expect(flat).toContain("failed / canceled never change again | — | **UNVERIFIED**");
     expect(flat).toContain("any later sighting of a status other than `succeeded` after a receipt was decided raises the staff notice anyway");
+    // [FX-4] CC's narrowed sentence, word for word; [FX-5] the correction the other way
+    expect(flat).toContain("**A non-succeeded status that is back to succeeded before its staff notice is sent is not mailed (the receipt was true); it is counted on the inventory**");
+    expect(flat).toContain("raises a staff notice \"Refund now succeeded\"");
+  });
+  it("[FX-1] the purge / fixture cleanup order: control first, then the PARENTS FOR UPDATE before any delete", () => {
+    expect(flat).toContain("BEFORE ANY DELETE, the PARENT rows `FOR UPDATE`, each in ONE statement in ascending id: the purged users rows, then their quote rows, then their payment rows");
+    expect(flat).toContain("L18-L20");
+    expect(runbook.replace(/\s+/g, " ")).toContain("**Lock the parents first** (refund B2 fix round, FX-1)");
+  });
+  it("[FX-12] [Fable F18] the blip residual; the provider key proved before the turn-on", () => {
+    expect(flat).toContain("An OFF / ON blip baselines what exists at the ON instant");
+    expect(flat).toContain("**First prove the provider key** with one NON-refund send");
   });
   it("the operator statement and its idempotence; the switch table", () => {
     expect(flat).toContain("select public.catering_refund_notices_set(true);");
