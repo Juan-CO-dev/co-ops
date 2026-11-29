@@ -186,14 +186,20 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
     "pat\u{1F600}@example.test", `${"\u{1F600}".repeat(241)}@example.test`, `${"\u{1F600}".repeat(242)}@example.test`,
     "*", "", "   ", "x",
   ];
-  const sqlAddress = async (t: string) => (await db.query<{ a: string | null }>("select public.catering_refund_notice_address($1) as a", [t])).rows[0]!.a;
-  it("[GG7] refundNoticeAddressValid answers EXACTLY what catering_refund_notice_address answers, token by token", async () => {
+  const sqlAddressPglite = async (t: string) => (await db.query<{ a: string | null }>("select public.catering_refund_notice_address($1) as a", [t])).rows[0]!.a;
+  /** The SIM database's [:space:] / [:cntrl:] code points (Postgres 17, ICU en_US.UTF-8), read from EVERY code point on
+   *  2026-11-29 by SCR/refund-0362/census-sim.mjs (read-only). PGlite refuses a strict subset; these four are the difference. */
+  const SIM_CENSUS = [[0x1, 0x20], [0x7f, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a], [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000]];
+  const SIM_ONLY = [0xa0, 0x1680, 0x2007, 0x202f];
+  /** The answer of 0362's validator on the SIM: PGlite's answer, except that a token holding one of SIM_ONLY is refused. */
+  const sqlAddress = async (t: string) => ([...t].some((c) => SIM_ONLY.includes(c.codePointAt(0)!)) ? null : sqlAddressPglite(t));
+  it("[GG7] refundNoticeAddressValid answers EXACTLY what catering_refund_notice_address answers on the SIM, token by token (PGlite where the two databases agree)", async () => {
     expect(TOKENS[24]!.length).toBe(254);
     for (const t of TOKENS) expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), (await sqlAddress(t)) !== null]);
     expect(refundNoticeAddressValid("pa\u0001t@example.test")).toBe(false); // Astra FX-8: an interior control character
     expect(refundNoticeAddressValid("  Pat@Example.TEST  ")).toBe(true);
   });
-  it("[GG7] the class, for EVERY code point: the TS twin refuses exactly what the database classifies [:space:] / [:cntrl:]", async () => {
+  it("[GG7] the class, for EVERY code point: the TS twin refuses exactly what the sim classifies [:space:] / [:cntrl:]; PGlite a strict subset", async () => {
     const census = (await db.query<{ lo: number; hi: number }>(`with c as (select g from generate_series(1, 1114111) g where g not between 55296 and 57343),
         m as (select g from c where chr(g) ~ '[[:space:][:cntrl:]]'), runs as (select g, g - row_number() over (order by g) as grp from m)
         select min(g)::int as lo, max(g)::int as hi from runs group by grp order by lo`)).rows.map((x) => [x.lo, x.hi]);
@@ -205,7 +211,15 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
       if ('@<>,;"()'.includes(ch)) continue; // the seven separators: refused by name, not by class
       if (!refundNoticeAddressValid(`a${ch}b@example.test`)) add(cp);
     }
-    expect(refused).toEqual(census);
+    expect(refused).toEqual(SIM_CENSUS); // the twin refuses EXACTLY what the sim's validator refuses
+    // PGlite (the harness) refuses a strict subset: the same runs once the four sim-only code points are taken out
+    const inRuns = (runs: number[][], cp: number) => runs.some(([lo, hi]) => cp >= lo! && cp <= hi!);
+    const pgliteOnly: number[] = [], simOnly: number[] = [];
+    for (const [lo, hi] of [...census, ...SIM_CENSUS]) for (let cp = lo!; cp <= hi!; cp++) {
+      if (inRuns(census, cp) && !inRuns(SIM_CENSUS, cp)) pgliteOnly.push(cp);
+      if (inRuns(SIM_CENSUS, cp) && !inRuns(census, cp) && !simOnly.includes(cp)) simOnly.push(cp);
+    }
+    expect([pgliteOnly, simOnly.sort((a, b) => a - b)]).toEqual([[], SIM_ONLY]);
   });
   it("[GG7] the allowlist entry check: a token the SQL refuses closes the gate beside a matching entry; one it accepts does not", async () => {
     const PAT = "pat@example.test";

@@ -173,11 +173,12 @@ export function refundAllowlistValid(list: string): boolean {
 const trimSpaces = (x: string): string => x.replace(/^ +| +$/g, "");
 /**
  * 0362's pattern `^C+@C+\.C+$` with C = `[^[:space:][:cntrl:]@<>,;"()]`, where `[:space:]` / `[:cntrl:]` are EXACTLY the
- * code points the harness database (PGlite, the real 0362) classifies so: U+0001-U+0020, U+007F-U+009F, U+2000-U+2006,
- * U+2008-U+200A, U+2028-U+2029, U+205F, U+3000 (the census test re-derives this from every code point; U+0000 cannot
- * reach Postgres text and is refused too).
+ * code points the SIM database classifies so (Postgres 17, ICU en_US.UTF-8, read from every code point on
+ * 2026-11-29): U+0001-U+0020, U+007F-U+00A0, U+1680, U+2000-U+200A, U+2028-U+2029, U+202F, U+205F, U+3000. The harness
+ * database (PGlite) refuses a strict SUBSET of these (not U+00A0, U+1680, U+2007, U+202F), so the twin is never laxer
+ * than either: the census test pins both. U+0000 cannot reach Postgres text and is refused too.
  */
-const SQL_ADDRESS = /^[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+@[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+\.[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+$/;
+const SQL_ADDRESS = /^[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+@[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+\.[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+$/;
 /**
  * [GG7] The TS twin of 0362 `catering_refund_notice_address(x) is not null`: `btrim` (spaces only), the pattern, at most
  * 254 characters (code points; `lower` maps one code point to one and never adds a refused one, so it cannot change the
