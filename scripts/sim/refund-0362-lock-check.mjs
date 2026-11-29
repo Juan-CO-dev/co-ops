@@ -32,7 +32,9 @@
  * occurrences -> guards on -> installed() true, else rollback), then B1's rows, the requests, the fixture owner's audit
  * rows, the payments, quotes, lead, customer, memberships, users, shop and ledger row by the fixture's ids; the
  * observation row back to its install state. A second read proves every count is 0. L18-L20 prove that FULL order (to
- * the payment row) against B1's F5, F6 and F8 in both start orders, with the waits observed.
+ * the payment row) against B1's F5, F6 and F8 in both start orders, with the waits observed. L20's F8 is its PROBE
+ * (the real body to its first answer, holding users SH + payments NKU), which needs parts_ready() true: a B3 stand-in
+ * `catering_refund_b3_ready()` is CREATED for L20 only and DROPPED right after (and by the cleanup if a step failed).
  * PRE-FLIGHT (read-only): the sim only; 0359 and 0362 installed; 0362 intact (installed() true) with notices OFF;
  * NO B1 state / mirror / request row and NO B2 row anywhere (only the fixture's may exist); the observation row in its
  * install state.
@@ -212,6 +214,12 @@ const fullCleanupBody = (f, i) => `select 1 from public.catering_refund_notice_c
     delete from public.catering_payments where id = ${q(f.p[i])};
     ${capture("r := jsonb_build_object('cleaned_to_payment', true);")}`;
 const f5Body = (f, i) => capture(callInto(`public.catering_refund_read_begin(${q(f.p[i])})`));
+/** B1's F8 that HOLDS its locks: its PROBE (p_reads null) takes the actor's users row FOR SHARE and the order's payments
+ *  FOR NO KEY UPDATE, then answers without raising (a refusal RAISES, and the capture block would release its locks).
+ *  It needs parts_ready() true, so L20 runs with a B3 stand-in (created for those rows only, then dropped). */
+const reserveProbeBody = (f, i) => capture(callInto(`public.catering_refund_reserve_fresh(${q(f.owner)}, ${q(f.q[Math.min(i, 6)])}, gen_random_uuid(), 500, 30000, 'customer_cancelled', null, 'panel', null)`));
+const B3_STAND_IN_SQL = `begin; create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$; commit;`;
+const B3_DROP_SQL = `begin; drop function public.catering_refund_b3_ready(); commit;`;
 
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
@@ -244,6 +252,7 @@ export function cleanupSQL(f) {
     delete from public.users where id in (${q(f.owner)}, ${q(f.mgr)});
     delete from public.locations where id = ${q(f.shop)};
     update public.catering_refund_notice_control set lease_until = null where id;
+    ${f.b3Created ? 'drop function if exists public.catering_refund_b3_ready();' : ''}
     ${f.opened ? 'select public.catering_refund_notices_set(false);' : ''}
     ${RESTORE_OBSERVATION};
     commit;`;
@@ -460,7 +469,8 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
     }
     // ── [FX-1] the FULL fixture cleanup (parents locked first, then B2 -> B1 -> main rows) vs B1's F5 / F6 / F8 ──
     for (const [label, body] of [['L18 F5 read_begin', (i) => f5Body(f, i)], ['L19 F5 + F6 a whole read', (i) => readBody(f, i, byPay.get(i) ?? [])],
-                                 ['L20 F8 reserve', (i) => reserveBody(f, i)]]) {
+                                 ['L20 F8 reserve (its probe: users SH -> payments NKU, held)', (i) => reserveProbeBody(f, i)]]) {
+      if (label.startsWith('L20')) { await query(B3_STAND_IN_SQL); f.b3Created = true; }
       for (const order of ['cleanup-first', 'b1-first']) {
         await step(`${label} vs the FULL fixture cleanup (control -> users -> quotes -> payments FOR UPDATE before any delete), ${order}: the second waits at its FIRST lock, no deadlock`, async () => {
           await fresh(2);
@@ -469,9 +479,14 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
           noDeadlock(x.holder, x.racer);
           const cleaned = order === 'cleanup-first' ? x.holder : x.racer;
           assert.ok(selfTest || cleaned?.ok?.cleaned_to_payment === true, `the cleanup ran to the payment row (${JSON.stringify(cleaned)?.slice(0, 200)})`);
+          if (label.startsWith('L20')) {
+            const b1 = order === 'cleanup-first' ? x.racer : x.holder;
+            assert.ok(selfTest || b1?.ok?.probe === true, `F8 ran its real body to the probe answer (${JSON.stringify(b1)?.slice(0, 200)})`);
+          }
           return `blocked=${x.blocked}`;
         });
       }
+      if (label.startsWith('L20') && f.b3Created) { await query(B3_DROP_SQL); f.b3Created = false; }
     }
     await step('_begin vs B1 F13 sweep_begin: PROCEEDS (the scan reads B1 rows by MVCC)', async () => {
       const x = await proceed({ body: beginBody(), role: SVC }, { body: sweepBody(), role: SVC, end: 'rollback' }, 'BF13');

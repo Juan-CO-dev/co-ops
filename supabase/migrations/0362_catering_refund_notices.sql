@@ -1,6 +1,6 @@
 -- Migration 0362_catering_refund_notices
 -- AUTHORED 2026-11-29 (refund Part B2, CO CC Opus lead, for CC). NOT YET APPLIED -- GATE CC/JUAN: sim first, then prod on Juan's word.
--- SIM: the PRE-fix-round file was applied 2026-11-29 UTC (version 20261129090059) and is re-applied from this fix-round file (stamp follows).
+-- APPLIED TO SIM 2026-11-29 UTC (schema_migrations version 20261129111959, name '0362_catering_refund_notices'; the fix-round file, after the pre-fix 20261129090059 was dropped on the sim)
 -- NUMBER: 0362 is claimed for refund Part B2 in co-ops-wt/.mig-claims. Apply order 0359 -> 0362 -> 0363.
 -- Plan: PLAN-refundB23.md revision 3 (section 2) under CC's build rulings BB0-BB11 (RULINGS-refundB23-build.md) and
 --   Juan 2026-11-29 Q1 (no automatic customer email after a refund fails: staff are told) / Q2 (ONE reply-to address for
