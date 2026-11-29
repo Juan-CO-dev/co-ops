@@ -1,6 +1,6 @@
 -- Migration 0362_catering_refund_notices
 -- AUTHORED 2026-11-29 (refund Part B2, CO CC Opus lead, for CC). NOT YET APPLIED -- GATE CC/JUAN: sim first, then prod on Juan's word.
--- APPLIED TO SIM 2026-11-29 UTC (schema_migrations version 20261129174105, name '0362_catering_refund_notices')
+-- APPLIED TO SIM 2026-11-29 UTC (schema_migrations version 20261129231746, name '0362_catering_refund_notices')
 -- (fix round 3's file, pinned commit 2a5136a3; the earlier sim versions 20261129090059, 20261129111959 and 20261129163200 were dropped first)
 -- NUMBER: 0362 is claimed for refund Part B2 in co-ops-wt/.mig-claims. Apply 0359 first. 0362 and 0363 (hotfix PR #654) are independent in either order.
 -- Plan: PLAN-refundB23.md revision 3 (section 2) under CC's build rulings BB0-BB11 (RULINGS-refundB23-build.md) and
