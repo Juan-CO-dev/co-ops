@@ -43,7 +43,12 @@
  * answers `deferred`, finishing while a third session still holds the tell's users row FOR UPDATE (never blocked by it);
  * L22b the move committed first: it WAITS at that users row while a probe takes the payment row NOWAIT, then records
  * recipient_changed + the tell. Both roll back; the house switch reads `off` on the sim and is set `live` inside the
- * _begin_io transaction only. L20's F8 is its PROBE
+ * _begin_io transaction only. [KK2] L23 races B1 admission and _observe in both orders on two tagged payments.
+ * L23a observes a natural failed sighting before admitting an earlier failed reversal. Its horizon includes that sighting.
+ * L23b admits against the failed mirror, then restores success before committing. The waiting observer sees the
+ * committed horizon and re-sights a success that already had a sighting. _begin takes the same control FOR UPDATE.
+ * The house switch is restored in each transaction that borrows it, and the existing payment cleanup removes L23 rows.
+ * L20's F8 is its PROBE
  * (the real body to its first answer, holding users SH + payments NKU), which needs parts_ready() true: a B3 stand-in
  * `catering_refund_b3_ready()` is CREATED for L20 only and DROPPED right after (and by the cleanup if a step failed).
  * PRE-FLIGHT (read-only): the sim only; 0359 and 0362 installed; 0362 intact (installed() true) with notices OFF;
@@ -64,7 +69,8 @@ const SVC = 'service_role';
 const parseOut = rows => { const v = rows?.[rows.length - 1]?.out; return v ? JSON.parse(v) : null; };
 const callInto = expr => `r := ${expr};`;
 const hex = () => randomUUID().replaceAll('-', '');
-const N = 8;
+const N = 10;
+const quoteOf = (f, i) => f.q[i === 7 ? 6 : i];
 
 /** The racer must FINISH while the holder still sleeps, and never be seen blocked by it ("proceed"). */
 async function proveProceed(query, holder, racer, tag, { selfTest = false } = {}) {
@@ -157,9 +163,9 @@ export function fixtureSQL(f) {
     insert into public.catering_customers(id,name,email,active,contact_person) values(${q(f.cust)},${q(f.tag)},${q(`customer-${f.tag.toLowerCase()}@example.test`)},true,'Synthetic');
     insert into public.catering_pipeline(id,contact_name,stage,location_id,assigned_to) values(${q(f.lead)},${q(f.tag)},'confirmed',${q(f.shop)},${q(f.mgr)});
     insert into public.catering_quotes(id,location_id,version,status,customer_id,pipeline_id) values
-      ${f.q.slice(0, 7).map(id => `(${q(id)},${q(f.shop)},1,'accepted',${q(f.cust)},${q(f.lead)})`).join(',')};
+      ${f.q.filter((_, i) => i !== 7).map(id => `(${q(id)},${q(f.shop)},1,'accepted',${q(f.cust)},${q(f.lead)})`).join(',')};
     insert into public.catering_payments(id,quote_id,customer_id,kind,amount_cents,status,provider,provider_ref,paid_at) values
-      ${f.p.map((id, i) => `(${q(id)},${q(f.q[Math.min(i, 6)])},${q(f.cust)},${i === 7 ? "'balance'" : "'deposit'"},30000,'paid','stripe',${q(f.pi[i])},clock_timestamp()-interval '1 day')`).join(',')};
+      ${f.p.map((id, i) => `(${q(id)},${q(quoteOf(f, i))},${q(f.cust)},${i === 7 ? "'balance'" : "'deposit'"},30000,'paid','stripe',${q(f.pi[i])},clock_timestamp()-interval '1 day')`).join(',')};
     insert into public.stripe_events(id,type,livemode,payload,received_at) values
       (${q(f.evCover)},'ping',false,jsonb_build_object('id',${q(f.evCover)},'synthetic',${q(f.tag)}),clock_timestamp()-interval '30 days');
     commit;`;
@@ -175,13 +181,14 @@ export const OPEN_SQL = `begin;
   commit;`;
 const ownerFacts = (f, i) => `jsonb_build_object('payment_intent', ${q(f.pi[i])}, 'charge', ${q(f.ch[i])}, 'currency', 'usd', 'livemode', false,
   'captured', 30000, 'account_slot', 'default', 'credential_fp', '0123456789abcdef')`;
-/** One whole B1 read of payment i (F5 -> F6 complete) retrieving the given refund ids (status `succeeded`). */
-const readBody = (f, i, ids) => capture(`b := public.catering_refund_read_begin(${q(f.p[i])});
-    r := public.catering_refund_record_read(${q(f.p[i])}, (b->>'read_id')::uuid, 'complete', ${ownerFacts(f, i)},
+/** One whole B1 read of payment i (F5 -> F6 complete) retrieving the given refund ids. */
+const readStatements = (f, i, ids, status = 'succeeded', result = 'r') => `b := public.catering_refund_read_begin(${q(f.p[i])});
+    ${result} := public.catering_refund_record_read(${q(f.p[i])}, (b->>'read_id')::uuid, 'complete', ${ownerFacts(f, i)},
       jsonb_build_array(jsonb_build_object('by', 'payment_intent', 'terminal', true, 'ids', jsonb_build_array(${ids.map(q).join(',')})),
                         jsonb_build_object('by', 'charge', 'terminal', true, 'ids', jsonb_build_array(${ids.map(q).join(',')}))),
       jsonb_build_array(${ids.map(id => `jsonb_build_object('id', ${q(id)}, 'amount', 1000, 'currency', 'usd', 'payment_intent', ${q(f.pi[i])}, 'charge', ${q(f.ch[i])},
-        'status', 'succeeded', 'created', extract(epoch from clock_timestamp())::bigint + 5, 'request_id', null)`).join(',')}));`, 'b jsonb;');
+        'status', ${q(status)}, 'created', extract(epoch from clock_timestamp())::bigint + 5, 'request_id', null)`).join(',')}));`;
+const readBody = (f, i, ids, status) => capture(readStatements(f, i, ids, status), 'b jsonb;');
 const observeBody = () => capture(callInto('public.catering_refund_notice_observe(500)'));
 const beginBody = () => capture(callInto('public.catering_refund_notice_begin(5, false)'));
 const endBody = claim => capture(callInto(`public.catering_refund_notice_end(${q(claim)}::uuid, '{}'::jsonb)`));
@@ -192,8 +199,8 @@ const noticesSetBody = on => capture(callInto(`public.catering_refund_notices_se
 const webhookBody = (f, i) => capture(`update public.catering_payments set paid_at = paid_at where id = ${q(f.p[i])}; get diagnostics n = row_count; r := jsonb_build_object('rows', n);`, 'n bigint;');
 const refundedBody = (f, i) => capture(`update public.catering_payments set status = 'refunded' where id = ${q(f.p[i])}; get diagnostics n = row_count; r := jsonb_build_object('rows', n);`, 'n bigint;');
 const usersLockBody = u => capture(`perform 1 from public.users where id = ${q(u)} for update; r := jsonb_build_object('locked', true);`);
-const attachBody = (f, i) => capture(callInto(`to_jsonb(public.catering_payment_attach_checkout(${q(f.p[i])}, ${q(f.q[Math.min(i, 6)])}, 30000, ${q(`cs_sim0362lock_${hex()}`)}))`));
-const reserveBody = (f, i) => capture(callInto(`public.catering_refund_reserve_fresh(${q(f.owner)}, ${q(f.q[Math.min(i, 6)])}, gen_random_uuid(), 500, 30000, 'customer_cancelled', null, 'panel', '[]'::jsonb)`));
+const attachBody = (f, i) => capture(callInto(`to_jsonb(public.catering_payment_attach_checkout(${q(f.p[i])}, ${q(quoteOf(f, i))}, 30000, ${q(`cs_sim0362lock_${hex()}`)}))`));
+const reserveBody = (f, i) => capture(callInto(`public.catering_refund_reserve_fresh(${q(f.owner)}, ${q(quoteOf(f, i))}, gen_random_uuid(), 500, 30000, 'customer_cancelled', null, 'panel', '[]'::jsonb)`));
 const sweepBody = () => capture(callInto('public.catering_refund_sweep_begin(5)'));
 const observeSetBody = () => capture(callInto('public.catering_refund_observe_set(false)'));
 /** 0362's ONE fixture-cleanup order (L17's holder), on payment i only. */
@@ -211,7 +218,7 @@ const f5Body = (f, i) => capture(callInto(`public.catering_refund_read_begin(${q
 /** B1's F8 that HOLDS its locks: its PROBE (p_reads null) takes the actor's users row FOR SHARE and the order's payments
  *  FOR NO KEY UPDATE, then answers without raising (a refusal RAISES, and the capture block would release its locks).
  *  It needs parts_ready() true, so L20 runs with a B3 stand-in (created for those rows only, then dropped). */
-const reserveProbeBody = (f, i) => capture(callInto(`public.catering_refund_reserve_fresh(${q(f.owner)}, ${q(f.q[Math.min(i, 6)])}, gen_random_uuid(), 500, 30000, 'customer_cancelled', null, 'panel', null)`));
+const reserveProbeBody = (f, i) => capture(callInto(`public.catering_refund_reserve_fresh(${q(f.owner)}, ${q(quoteOf(f, i))}, gen_random_uuid(), 500, 30000, 'customer_cancelled', null, 'panel', null)`));
 const B3_STAND_IN_SQL = `begin; create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$; commit;`;
 const B3_DROP_SQL = `begin; drop function public.catering_refund_b3_ready(); commit;`;
 
@@ -254,6 +261,31 @@ const ioL22Body = (n, claim, token) => `update public.report_settings set value 
       'row_state', (select d.state from public.catering_refund_notices d where d.id = ${q(n)}),
       'tells', (select count(*) from public.catering_refund_notices t join public.catering_refund_notices d on d.refund_id = t.refund_id
                  where d.id = ${q(n)} and t.kind = 'staff_tell_customer'))))::text, true); end $facts$`;
+/** Borrow the house delivery mode for one RPC transaction and restore it before commit. */
+const withL23Live = (mode, body) => `update public.report_settings set value = to_jsonb('live'::text)
+     where key = 'digest_delivery_mode';
+    set local role ${SVC};
+    ${body};
+    reset role;
+    update public.report_settings set value = ${q(mode)}::jsonb where key = 'digest_delivery_mode'`;
+
+const decideL23Body = (row, claim) => capture(callInto(`public.catering_refund_notice_decide(${q(row.notice_id)}::uuid,
+    ${q(claim)}::uuid, ${q(row.address_fp)}, ${q(row.principal)}::uuid, 'open')`));
+
+/** Admit against the failed mirror. L23b then restores success in the same transaction, before releasing control SHARE. */
+const ioL23Body = (f, i, row, claim, restoreSuccess = false) => {
+  const from = 'refund-lock-check@example.test';
+  return capture(`admission := public.catering_refund_notice_begin_io(${q(row.notice_id)}::uuid, ${q(claim)}::uuid,
+    null, 'open', ${q(row.address)}, jsonb_build_object('to', ${q(row.address)}::text, 'from', ${q(from)}::text),
+    ${q(from)}, null, '0123456789abcdef', ${q(row.sentence_key)});
+    ${restoreSuccess ? `if admission ->> 'result' = 'go' then
+      ${readStatements(f, i, [row.refund_id], 'succeeded', 'read_result')}
+      if read_result ->> 'result' is distinct from 'complete' then
+        raise exception 'L23b: success mirror read failed: %', read_result;
+      end if;
+    end if;` : ''}
+    r := jsonb_build_object('admission', admission, 'read', read_result);`, 'admission jsonb; b jsonb; read_result jsonb;');
+};
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
     last_pass_complete = null where id`;
@@ -356,12 +388,12 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
   /** A new mirrored refund on payment i (B1's real read), not yet sighted by B2: the next fan-out will lock i. */
   // a complete read retrieves EVERY refund already mirrored for the payment (F6's completeness), so keep them per payment
   const byPay = new Map();
-  const fresh = async i => {
+  const fresh = async (i, status) => {
     const id = `re_sim0362lock_${hex()}`;
     const ids = [...(byPay.get(i) ?? []), id];
     byPay.set(i, ids);
     f.refunds.push(id);
-    const x = await tx(`read-${i}-${++n}`, readBody(f, i, ids), SVC);
+    const x = await tx(`read-${i}-${++n}`, readBody(f, i, ids, status), SVC);
     assert.equal(x?.ok?.result, 'complete', `read of payment ${i} (${JSON.stringify(x)?.slice(0, 300)})`);
     return id;
   };
@@ -382,7 +414,7 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
     if (!f.opened) throw new Error('the gate could not be opened');
     await step('fixture (committed, synthetic, tagged)', async () => { await query(fixtureSQL(f)); fixtureMade = true; return f.tag; });
     if (!fixtureMade) throw new Error('no fixture');
-    for (let i = 0; i < N; i++) await noticeOf(i);
+    for (let i = 0; i < 8; i++) await noticeOf(i);
 
     // ── fan-out rows (control UPD -> users KS asc -> payments KS asc -> inserts) ──
     await step('L1 fan-out vs main\'s webhook payment UPDATE (KS vs NKU): the UPDATE PROCEEDS', async () => {
@@ -629,6 +661,64 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
         } finally { await setEmail(original); }
       });
       await step('L22 after: B1\'s observation row back to its install state', async () => { await query(`begin; ${RESTORE_OBSERVATION}; commit;`); });
+    }
+    let claimL23;
+    try {
+      const [{ mode }] = await query(`select value::text as mode from public.report_settings where key = 'digest_delivery_mode'`);
+      const live = body => withL23Live(mode, body);
+      const [a, b] = [8, 9];
+      const refundIds = [await fresh(a, 'failed'), await fresh(b, 'failed')];
+      const lease = await tx('L23-lease', live(capture(callInto('public.catering_refund_notice_begin(200, false)'))));
+      claimL23 = lease?.ok?.claim_id;
+      await step('L23 fixture: real scan leases both tagged failure reversals', async () => {
+        assert.equal(lease?.ok?.claimed, true, JSON.stringify(lease)?.slice(0, 300));
+        assert.ok(claimL23, 'L23 requires a live claim');
+      });
+      for (const [i, refund] of [[a, refundIds[0]], [b, refundIds[1]]]) {
+        const observeFirst = i === a;
+        const name = observeFirst ? 'L23a' : 'L23b';
+        await step(`${name} L23_control_orders_recovery_horizon (${observeFirst ? '_observe first' : 'B1 first'})`, async () => {
+          const row = lease?.ok?.rows?.find(r => r.refund_id === refund && r.kind === 'staff_reversal' && r.principal === f.mgr);
+          assert.equal(row?.status_word, 'failed', 'the lease must include failed @1 for the fixture manager');
+          const decided = await tx(`${name}-decide`, live(decideL23Body(row, claimL23)));
+          assert.deepEqual([decided?.ok?.result, decided?.ok?.state], ['decided', 'scheduled'], JSON.stringify(decided));
+          const setStatus = async status => {
+            const read = await tx(`${name}-${status}`, readBody(f, i, [refund], status), SVC);
+            assert.equal(read?.ok?.result, 'complete', JSON.stringify(read));
+          };
+          await setStatus('succeeded');
+          const prior = await tx(`${name}-success-sighting`, observeBody(), SVC);
+          assert.equal(prior?.ok?.result, 'observed', JSON.stringify(prior));
+          await setStatus('failed');
+
+          const observe = { body: observeBody(), role: SVC };
+          const admit = { body: live(ioL23Body(f, i, row, claimL23, !observeFirst)) };
+          const raceResult = observeFirst ? await race(observe, admit, name) : await race(admit, observe, name);
+          noDeadlock(raceResult.holder, raceResult.racer);
+          const [observation, admission] = observeFirst ? [raceResult.holder, raceResult.racer] : [raceResult.racer, raceResult.holder];
+          const facts = await query(`select kind, observed_seq, observed_status, decision
+            from public.catering_refund_notice_occurrences where refund_id = ${q(refund)}
+              and kind in ('refund_sighting', 'recovery_owed', 'staff_reversal') order by kind, observed_seq`);
+          const horizons = facts.filter(r => r.kind === 'recovery_owed').map(r => Number(r.observed_seq));
+          const sightings = facts.filter(r => r.kind === 'refund_sighting').map(r => [Number(r.observed_seq), r.observed_status]);
+          const recoveries = facts.filter(r => r.kind === 'staff_reversal' && r.observed_status === 'succeeded' && r.decision === 'live')
+            .map(r => Number(r.observed_seq));
+          // Report the wait and RPCs before the new-state assertions so the same fixture can be run on the prior 0362.
+          log(`${name} evidence wait=${raceResult.blocked} observe=${JSON.stringify(observation)} B1=${JSON.stringify(admission)} sightings=${JSON.stringify(sightings)} horizons=${JSON.stringify(horizons)} recoveries=${JSON.stringify(recoveries)}`);
+          assert.equal(observation?.ok?.result, 'observed');
+          assert.deepEqual([admission?.ok?.admission?.result, admission?.ok?.admission?.attempt], ['go', 1]);
+          if (!observeFirst) assert.equal(admission?.ok?.read?.result, 'complete');
+          assert.deepEqual(horizons, [observeFirst ? 3 : 2], 'B1 must persist the latest committed sighting as its horizon');
+          assert.deepEqual(sightings, [[1, 'failed'], [2, 'succeeded'], [3, observeFirst ? 'failed' : 'succeeded']]);
+          assert.deepEqual(recoveries, observeFirst ? [] : [3], 'the waiting observer must raise the post-admission recovery');
+          return `blocked=${raceResult.blocked} answer=go latest-sighting=${sightings.at(-1)[0]} horizon=${horizons[0]} recoveries=${recoveries.length}`;
+        });
+      }
+    } finally {
+      if (claimL23) await step('L23 after: end the fixture claim', async () => {
+        const ended = await tx('L23-end', endBody(claimL23), SVC);
+        assert.equal(ended?.ok?.result, 'ended', JSON.stringify(ended));
+      });
     }
     await step('_begin vs B1 F13 sweep_begin: PROCEEDS (the scan reads B1 rows by MVCC)', async () => {
       const x = await proceed({ body: beginBody(), role: SVC }, { body: sweepBody(), role: SVC, end: 'rollback' }, 'BF13');
