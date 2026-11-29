@@ -159,15 +159,20 @@ export function refundNoticeDelivery(input: { allowlist: string | undefined; por
   }
 }
 /**
- * [FX-8] [GG7] EVERY entry of the refund allowlist is `*` or an address the SQL would accept (`refundNoticeAddress`, the
- * exact twin of 0362's validator); empty pieces between commas (spaces only) are ignored; any other token makes the
- * whole list malformed, and a malformed list is `allowlist_closed`, never open (a valid matching entry beside a
- * malformed one does not open the gate).
+ * [FX-8] [GG7] [HH3] EVERY entry of the refund allowlist is `*` or a PLAIN-ASCII address the SQL would accept; empty
+ * pieces between commas (spaces only) are ignored; any other token makes the whole list malformed, and a malformed list
+ * is `allowlist_closed`, never open (a valid matching entry beside a malformed one does not open the gate).
+ * [HH3] An entry with any character outside U+0001-U+007F is malformed: on ASCII the database's `lower()` maps one code
+ * point to one and its [:space:] / [:cntrl:] are the same under ICU and C, so this check and its SQL statement
+ * (`octet_length(t) = char_length(t) and catering_refund_notice_address(t) is not null`, 0362's comment beside the
+ * validator) give the same answer on every token, on PGlite and on the sim alike. Recipient addresses are not judged here.
  */
 export function refundAllowlistValid(list: string): boolean {
   const entries = list.split(",").map(trimSpaces).filter((x) => x !== "");
-  return entries.length > 0 && entries.every((x) => x === "*" || refundNoticeAddressValid(x));
+  return entries.length > 0 && entries.every((x) => x === "*" || (isPlainAscii(x) && refundNoticeAddressValid(x)));
 }
+/** [HH3] Every code point in U+0001-U+007F (U+0000 cannot reach Postgres text; it is refused by the class below too). */
+export const isPlainAscii = (x: string): boolean => /^[\x01-\x7f]*$/.test(x);
 
 /** `btrim(x)`: Postgres trims SPACES only (a tab or a newline stays, and the class below refuses it). */
 const trimSpaces = (x: string): string => x.replace(/^ +| +$/g, "");
@@ -180,9 +185,11 @@ const trimSpaces = (x: string): string => x.replace(/^ +| +$/g, "");
  */
 const SQL_ADDRESS = /^[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+@[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+\.[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000@<>,;"()]+$/;
 /**
- * [GG7] The TS twin of 0362 `catering_refund_notice_address(x) is not null`: `btrim` (spaces only), the pattern, at most
- * 254 characters (code points; `lower` maps one code point to one and never adds a refused one, so it cannot change the
- * answer). One table test feeds the same tokens to both and asserts identical answers.
+ * [GG7] The TS twin of 0362 `catering_refund_notice_address(x) is not null` ON ASCII: `btrim` (spaces only), the
+ * pattern, at most 254 code points. [HH3] It is EXACT only on plain-ASCII tokens: the sim's ICU `lower()` EXPANDS some
+ * code points (U+0130 -> `i` + U+0307), so a non-ASCII token's length after `lower` can exceed its raw length. The one
+ * caller (the allowlist entry check) therefore refuses every non-ASCII entry before asking this. One table test feeds
+ * the same tokens to both sides (PGlite and the sim) and asserts identical answers.
  */
 export function refundNoticeAddressValid(raw: string | null | undefined): boolean {
   const v = trimSpaces(raw ?? "");

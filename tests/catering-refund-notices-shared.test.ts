@@ -173,19 +173,18 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
     expect(refundNoticeTells("send_failed", null)).toBe(true);
   });
 
-  // [GG7] ONE token table, fed to the TS entry check AND to the SQL address validator (PGlite carrying the real 0362)
-  const TOKENS: string[] = [
-    "pat@example.test", "  Pat@Example.TEST  ", "pat@example.test.", "a.b-c+d_e@sub.example.test",
-    "\tpat@example.test", "pat@example.test\n", "pat@example.test\r", "pat\u000b@example.test", "pat\u000c@example.test",
-    "pa\u0001t@example.test", "pat\u001f@example.test", "pat\u007f@example.test", "pa t@example.test",
-    "pat@@example.test", "pat@example", "@example.test", "pat@", "pat@.test", "pat.example.test",
-    "<pat@example.test>", "pat@example.test;x", "\"pat\"@example.test", "pat(x)@example.test", "pat,x@example.test",
-    `${"a".repeat(241)}@example.test`, `${"a".repeat(242)}@example.test`,
-    "\u00fc@example.test", "\u00dc@EXAMPLE.TEST", "pat@ex\u00e4mple.test", "pat\u00a0@example.test", "pat\u0085@example.test",
-    "pat\u2028@example.test", "pat\u2007@example.test", "pat\u1680@example.test", "pat\u3000@example.test",
-    "pat\u{1F600}@example.test", `${"\u{1F600}".repeat(241)}@example.test`, `${"\u{1F600}".repeat(242)}@example.test`,
-    "*", "", "   ", "x",
-  ];
+  // [GG7] [HH3] ONE token table, tests/fixtures/refund-allowlist-tokens.json (shared with the read-only sim run
+  // SCR/refund-0362/tokens-sim.mjs, whose answers it records): fed to the TS checks, to PGlite carrying the real 0362,
+  // and compared with what the SIM answered.
+  const TOKENS_FX = JSON.parse(readFileSync("tests/fixtures/refund-allowlist-tokens.json", "utf8")) as {
+    tokens: string[]; sim: boolean[]; simAddress: boolean[]; simRun: { db: string; lowerLen: number[] } };
+  const TOKENS: string[] = TOKENS_FX.tokens;
+  const I_DOT = String.fromCodePoint(0x130); // LATIN CAPITAL LETTER I WITH DOT ABOVE: ICU lower() = "i" + U+0307
+  const PAT = "pat@example.test";
+  const isAscii = (t: string) => [...t].every((c) => c.codePointAt(0)! <= 0x7f);
+  /** [HH3] The allowlist entry rule in SQL, EXACTLY as the sim run executes it (here on PGlite, the real 0362). */
+  const sqlAllowPglite = async (t: string) => (await db.query<{ v: boolean }>(
+    "select octet_length($1::text) = char_length($1::text) and public.catering_refund_notice_address($1::text) is not null as v", [t])).rows[0]!.v;
   const sqlAddressPglite = async (t: string) => (await db.query<{ a: string | null }>("select public.catering_refund_notice_address($1) as a", [t])).rows[0]!.a;
   /** The SIM database's [:space:] / [:cntrl:] code points (Postgres 17, ICU en_US.UTF-8), read from EVERY code point on
    *  2026-11-29 by SCR/refund-0362/census-sim.mjs (read-only). PGlite refuses a strict subset; these four are the difference. */
@@ -193,9 +192,19 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
   const SIM_ONLY = [0xa0, 0x1680, 0x2007, 0x202f];
   /** The answer of 0362's validator on the SIM: PGlite's answer, except that a token holding one of SIM_ONLY is refused. */
   const sqlAddress = async (t: string) => ([...t].some((c) => SIM_ONLY.includes(c.codePointAt(0)!)) ? null : sqlAddressPglite(t));
-  it("[GG7] refundNoticeAddressValid answers EXACTLY what catering_refund_notice_address answers on the SIM, token by token (PGlite where the two databases agree)", async () => {
+  it("[GG7] [HH3] refundNoticeAddressValid answers EXACTLY what catering_refund_notice_address answers on every ASCII token: PGlite AND the sim (recorded)", async () => {
     expect(TOKENS[24]!.length).toBe(254);
-    for (const t of TOKENS) expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), (await sqlAddress(t)) !== null]);
+    expect([TOKENS_FX.sim.length, TOKENS_FX.simAddress.length, TOKENS_FX.simRun.lowerLen.length]).toEqual([TOKENS.length, TOKENS.length, TOKENS.length]);
+    for (const [i, t] of TOKENS.entries()) {
+      if (!isAscii(t)) continue; // [HH3] exact on ASCII only: the allowlist refuses every other token before asking it
+      expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), (await sqlAddressPglite(t)) !== null]);
+      expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), TOKENS_FX.simAddress[i]]);
+    }
+    // the modelled sim of round 2 (PGlite + the four sim-only space code points) still agrees on every token WITHOUT an
+    // expanding code point; the expanding ones are HH3's own test below
+    for (const t of TOKENS.filter((x) => !x.includes(I_DOT))) {
+      expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), (await sqlAddress(t)) !== null]);
+    }
     expect(refundNoticeAddressValid("pa\u0001t@example.test")).toBe(false); // Astra FX-8: an interior control character
     expect(refundNoticeAddressValid("  Pat@Example.TEST  ")).toBe(true);
   });
@@ -221,15 +230,45 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
     }
     expect([pgliteOnly, simOnly.sort((a, b) => a - b)]).toEqual([[], SIM_ONLY]);
   });
-  it("[GG7] the allowlist entry check: a token the SQL refuses closes the gate beside a matching entry; one it accepts does not", async () => {
-    const PAT = "pat@example.test";
-    for (const t of TOKENS.filter((x) => !x.includes(","))) {
+  it("[GG7] [HH3] the allowlist entry rule, token by token: TypeScript === SQL on PGlite (the real 0362) === SQL on the SIM (recorded); a refused token closes the gate beside a matching entry", async () => {
+    let compared = 0;
+    for (const [i, t] of TOKENS.entries()) {
+      if (t.includes(",")) continue; // a comma splits entries
       const piece = t.replace(/^ +| +$/g, "");
-      const valid = piece === "" || piece === "*" || (await sqlAddress(t)) !== null;
-      expect([JSON.stringify(t), refundAllowlistValid(`${PAT},${t}`)]).toEqual([JSON.stringify(t), valid]);
+      const byName = piece === "" || piece === "*"; // an empty piece is ignored; `*` is allowed by name, not as an address
+      const ts = refundAllowlistValid(`${PAT},${t}`);
+      const pg = byName || (await sqlAllowPglite(t));
+      const sim = byName || TOKENS_FX.sim[i]!;
+      expect([JSON.stringify(t), ts, ts]).toEqual([JSON.stringify(t), pg, sim]);
       expect([JSON.stringify(t), refundNoticeDelivery({ allowlist: `${PAT},${t}`, portalAllowlist: "*", email: PAT })])
-        .toEqual([JSON.stringify(t), valid ? "open" : "allowlist_closed"]);
+        .toEqual([JSON.stringify(t), ts ? "open" : "allowlist_closed"]);
+      compared++;
     }
+    expect(compared).toBe(TOKENS.length - 1);
+    // every non-ASCII token is refused, on all three
+    for (const [i, t] of TOKENS.entries()) if (!isAscii(t)) expect([JSON.stringify(t), refundAllowlistValid(t), TOKENS_FX.sim[i]]).toEqual([JSON.stringify(t), false, false]);
+  });
+  it("[HH3] the case-EXPANDING tokens (250 x U+0130 + \"@a.b\" and three more): 254 code points raw, past 254 after the SIM's ICU lower(); beside a valid matching entry each is allowlist_closed on BOTH sides", async () => {
+    expect(TOKENS).toContain(`${I_DOT.repeat(250)}@a.b`);
+    const expanding = [...TOKENS.entries()].filter(([, t]) => t.includes(I_DOT) && [...t].length === 254);
+    expect(expanding.length).toBe(4);
+    expect(TOKENS_FX.simRun.db).toMatch(/ICU en_US\.UTF-8 UTF8/);
+    for (const [i, t] of expanding) {
+      const name = JSON.stringify(t).slice(0, 40);
+      expect([name, TOKENS_FX.simRun.lowerLen[i]! > 254, TOKENS_FX.simAddress[i]]).toEqual([name, true, false]); // the sim expands and refuses it
+      expect([name, refundNoticeAddressValid(t)]).toEqual([name, true]); // the raw-length twin alone would have accepted it (Astra R2-3)
+      expect([name, refundAllowlistValid(t), await sqlAllowPglite(t), TOKENS_FX.sim[i]]).toEqual([name, false, false, false]);
+      for (const list of [`${t},${PAT}`, `${PAT},${t}`]) {
+        expect([name, refundNoticeDelivery({ allowlist: list, portalAllowlist: "*", email: PAT })]).toEqual([name, "allowlist_closed"]);
+        // the SQL side of the same list: every entry by the SQL rule -> one refused entry closes it (PGlite, and the sim's record)
+        const pgEntries = await Promise.all(list.split(",").map((e) => sqlAllowPglite(e)));
+        const simEntries = list.split(",").map((e) => TOKENS_FX.sim[TOKENS.indexOf(e)]);
+        expect([name, pgEntries.every(Boolean), simEntries.every(Boolean), simEntries.length]).toEqual([name, false, false, 2]);
+      }
+    }
+    // a short non-ASCII token the sim's VALIDATOR accepts is still refused by the allowlist rule, on both sides
+    const short = TOKENS.indexOf(`${I_DOT}@example.test`);
+    expect([TOKENS_FX.simAddress[short], TOKENS_FX.sim[short], await sqlAllowPglite(TOKENS[short]!), refundAllowlistValid(TOKENS[short]!)]).toEqual([true, false, false, false]);
   });
 });
 

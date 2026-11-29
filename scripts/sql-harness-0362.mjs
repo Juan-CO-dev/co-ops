@@ -2160,6 +2160,161 @@ group("gg8_address_only_with_the_decision (GG8)", async (db) => {
   await db.query("update public.users set email = 'mgr@example.test' where id = $1", [s.mgr]);
 });
 
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Fix round 3 (RULINGS-refundB2-fix3.md HH1-HH3): one named group per ruling (HH3 is the shared token table, vitest)
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+/** The provider calls made FOR one delivery row (its idempotency key). */
+const callsFor = (prov, noticeId) => prov.calls.filter((c) => c.key === `catering-refund-notice:${noticeId}`).length;
+
+group("hh1_begin_io_tell_survives_a_long_off (HH1)", async (db) => {
+  for (const [fn, needle] of [["catering_refund_notice_dated_ends", "greatest(d.created_at, v_on)"],
+                              ["catering_refund_notice_decide", "greatest(d.created_at, c.on_since)"],
+                              ["catering_refund_notice_begin_io", "greatest(d.created_at, c.on_since)"]]) {
+    check(fnBody(fn).includes(needle), `${fn}: the HH1 clock (${needle}) for the recipient_changed tell (S7 / D8 / B7)`);
+  }
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  for (const [variant, passesWhileOff] of [["a", true], ["b", false]]) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    await db.query("update public.catering_customers set email = $2 where id = $1", [s.cust, `payer-hh1${variant}@example.test`]);
+    const r = refund(p, 300);
+    await seen(db, s, [r], p); await step(db, s, { provider: prov }); await later(db, "32 minutes");
+    await db.query("update public.catering_customers set email = $2 where id = $1", [s.cust, `moved-hh1${variant}@example.test`]);
+    const out = await step(db, s, { provider: prov, skipEnd: true }); // _begin_io ends the receipt and records the tell; NO _end yet
+    eq([(await receipt(db, r.id)).state, (await receipt(db, r.id)).reason], ["suppressed", "recipient_changed"], `${variant}: fixture: begin_io: suppressed / recipient_changed`);
+    const tellRows = () => deliveries(db, "kind = 'staff_tell_customer' and refund_id = $1", [r.id]);
+    eq((await tellRows()).map((d) => d.state), ["new"], `${variant}: the tell is recorded by _begin_io (new)`);
+    // FX-7 control: an ordinary undecided row of the same age (a fresh refund's Dashboard staff row and receipt, never leased)
+    const pc = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(pc.id, pc);
+    const rc = refund(pc, 200); await seen(db, s, [rc], pc);
+    await noticesSet(db, false); // OFF commits between _begin_io and _end
+    await endRaw(db, out.begin.claim_id);
+    await later(db, "73 hours"); // OFF held past every 72-hour dated end
+    if (passesWhileOff) {
+      const off = await beginRaw(db, 50, false);
+      const maint = await beginRaw(db, 50, true);
+      eq([off.claimed, off.reason, maint.claimed, maint.reason], [false, "notices_not_recorded", false, "notices_not_recorded"],
+        `${variant}: fixture: an OFF dated-ends pass and a maintenance pass ran while OFF`);
+      eq((await tellRows()).map((d) => d.state), ["new"], `${variant}: no dated end evaluated while OFF ends the tell (S7 skips it), 73 h on`);
+      eq(await states(db, "refund_id = $1 and kind in ('customer_receipt', 'staff_dashboard_refund')", [rc.id]),
+        ["customer_receipt:too_late", "staff_dashboard_refund:too_late"], `${variant}: FX-7 unchanged: every other row of that age ended too_late while OFF`);
+    }
+    await later(db, "1 minute");
+    await noticesSet(db, true);
+    const tell = (await tellRows())[0];
+    eq(tell.state, "new", `${variant}: ON again: the first ON scan has not run yet, the tell still new (never baselined)`);
+    await step(db, s, { provider: prov }); // the first ON scan (its dated ends run BEFORE leasing), then the pass
+    eq((await tellRows()).map((d) => d.state), ["accepted"], `${variant}: the first ON pass did not end it too_late: it was leased and mailed`);
+    eq(callsFor(prov, tell.id), 1, `${variant}: exactly ONE staff send of that tell`);
+    if (!passesWhileOff) {
+      eq(await states(db, "refund_id = $1 and kind in ('customer_receipt', 'staff_dashboard_refund')", [rc.id]),
+        ["customer_receipt:too_late", "staff_dashboard_refund:too_late"], `${variant}: FX-7 unchanged: the first ON scan ended every other row of that age too_late`);
+    }
+    await step(db, s, { provider: prov });
+    eq(callsFor(prov, tell.id), 1, `${variant}: …and never again`);
+  }
+  await db.query("update public.catering_customers set email = 'customer-restored@example.test' where id = $1", [s.cust]);
+});
+
+group("hh2_no_receipt_scheduled_after_a_failure_notice (HH2)", async (db) => {
+  const s = await scene2(db);
+  const prov = fakeProvider();
+  // ── D4: Astra's interleaving ──
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  const r = refund(p, 300, { status: "failed" });
+  await seen(db, s, [r], p);
+  let b = await beginRaw(db); // a pass that sends only the failure notice (the receipt is leased but not reached)
+  const st = rowOf(b, (x) => x.kind === "staff_reversal" && x.refund_id === r.id);
+  eq((await rpc(db, "catering_refund_notice_decide", [st.notice_id, b.claim_id, st.address_fp, st.principal, "open"])).state, "scheduled", "D4 fixture: the failure notice is decided");
+  const io = await beginIo(db, b, st);
+  const ans = await prov.send(envelopeFor(st), io.idempotency_key);
+  await rpc(db, "catering_refund_notice_settle", [st.notice_id, b.claim_id, "accepted", ans.id, null]);
+  await endRaw(db, b.claim_id);
+  eq([(await receipt(db, r.id)).state, (await deliveries(db, "id = $1", [st.notice_id]))[0].state], ["new", "accepted"],
+    "D4 fixture: the failure notice was SENT while the receipt is still new");
+  await later(db, "1 minute");
+  b = await beginRaw(db); // the scan, with the mirror still `failed` (no new sighting), leases the receipt
+  const rc = rowOf(b, (x) => x.kind === "customer_receipt" && x.refund_id === r.id);
+  check(!!rc, "D4: the scan (mirror failed) leased the still-new receipt");
+  r.status = "succeeded"; await mirror(db, s, p, [r]); // B1's real read commits `succeeded` (B2 has not sighted it)
+  const d = await rpc(db, "catering_refund_notice_decide", [rc.notice_id, b.claim_id, rc.address_fp, rc.principal, "open"]);
+  eq([d.result, d.why], ["not_decidable", "recovery_pending"], "D4: _decide re-checks the predicate under the payment lock and does NOT schedule");
+  const r1 = await receipt(db, r.id);
+  eq([r1.state, r1.first_success_seen_at, r1.send_not_before, r1.recipient_decided_at], ["new", null, null, null], "D4: …nothing written (never scheduled)");
+  await endRaw(db, b.claim_id);
+  await later(db, "1 minute");
+  await step(db, s, { provider: prov }); // the next scan's sighting of `succeeded`: GG5's statement
+  const r2 = await receipt(db, r.id);
+  eq([r2.state, r2.reason], ["withheld", "failure_notified"], "D4: the next sighting's GG5 statement ends it withheld / failure_notified");
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_reversal' and refund_id = $1 and observed_status = 'succeeded'", [r.id]), 1,
+    "D4: …and raises exactly ONE recovery staff item");
+  await later(db, "40 minutes"); // past the 30-minute hold
+  for (let i = 0; i < 2; i++) await step(db, s, { provider: prov });
+  eq([custCalls(prov), (await receipt(db, r.id)).state, (await receipt(db, r.id)).first_success_seen_at], [0, "withheld", null],
+    "D4: run past the hold: no customer provider call; the receipt was never scheduled");
+  eq(await states(db, "kind = 'staff_reversal' and refund_id = $1", [r.id]), ["staff_reversal:accepted", "staff_reversal:accepted"],
+    "D4: staff got the failure notice and the ONE recovery item");
+
+  // ── S1: a HELD receipt, the predicate true, the mirror `succeeded`, the status edges run with no sighting ──
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2x = refund(p2, 400, { status: "failed" });
+  await seen(db, s, [r2x], p2);
+  b = await beginRaw(db);
+  const st2 = rowOf(b, (x) => x.kind === "staff_reversal" && x.refund_id === r2x.id);
+  const rc2 = rowOf(b, (x) => x.kind === "customer_receipt" && x.refund_id === r2x.id);
+  await rpc(db, "catering_refund_notice_decide", [st2.notice_id, b.claim_id, st2.address_fp, st2.principal, "open"]);
+  const io2 = await beginIo(db, b, st2);
+  await rpc(db, "catering_refund_notice_settle", [st2.notice_id, b.claim_id, "accepted", (await prov.send(envelopeFor(st2), io2.idempotency_key)).id, null]);
+  r2x.status = "pending"; await mirror(db, s, p2, [r2x]);
+  eq((await rpc(db, "catering_refund_notice_decide", [rc2.notice_id, b.claim_id, rc2.address_fp, rc2.principal, "open"])).state, "held",
+    "S1 fixture: failure notice sent, then the receipt decided held (the mirror said pending)");
+  await endRaw(db, b.claim_id);
+  r2x.status = "succeeded"; await mirror(db, s, p2, [r2x]);
+  await db.exec("begin");
+  const edges = (await one(db, "select public.catering_refund_notice_status_edges() as e")).e;
+  eq([(await receipt(db, r2x.id)).state, Number(edges.S1)], ["held", 0], "S1: the status edges (no sighting in between) leave it held: S1 refuses");
+  await db.exec("rollback");
+  await later(db, "1 minute");
+  await step(db, s, { provider: prov });
+  eq([(await receipt(db, r2x.id)).state, (await receipt(db, r2x.id)).reason], ["withheld", "failure_notified"], "S1: the next scan's GG5 statement ends it");
+
+  // ── B1: a SCHEDULED receipt whose refund's failure notice may have been sent (fixture row), at admission ──
+  const p3 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p3.id, p3);
+  const r3 = refund(p3, 500);
+  await seen(db, s, [r3], p3); await step(db, s, { provider: prov });
+  eq((await receipt(db, r3.id)).state, "scheduled", "B1 fixture: the receipt is scheduled");
+  await later(db, "32 minutes");
+  const occ = (await one(db, `insert into public.catering_refund_notice_occurrences (kind, occurrence_key, decision, refund_id, payment_id, observed_seq, observed_status, observed_at, trigger_at)
+      values ('staff_reversal', $1 || '@99', 'live', $1, $2, 99, 'failed', clock_timestamp(), clock_timestamp()) returning id`, [r3.id, p3.id])).id;
+  await fx(db, `insert into public.catering_refund_notices (occurrence_id, kind, recipient_key, payment_id, refund_id, recipient_user_id, language, policy_mode, policy_decided_at, state, reason)
+      values ($1, 'staff_reversal', $2::uuid::text, $3, $4, $2::uuid, 'en', 'live', clock_timestamp(), 'delivery_unknown', 'cutoff_reached')`, [occ, s.mgr, p3.id, r3.id]);
+  const before3 = custCalls(prov);
+  const rc3 = (await receipt(db, r3.id)).id;
+  const out3 = await step(db, s, { provider: prov });
+  const io3 = out3.rows.find((x) => x.id === rc3)?.steps.find((x) => x[0] === "begin_io")?.[1];
+  eq([io3?.result, io3?.why], ["no_call", "recovery_pending"], "B1: _begin_io re-checks the predicate under the payment lock and does not admit");
+  eq([(await receipt(db, r3.id)).state, (await receipt(db, r3.id)).attempts, custCalls(prov) - before3], ["scheduled", 0, 0], "B1: …nothing written, no customer provider call");
+
+  // ── B5: a same-key RETRY of an attempted receipt, after a failure notice was sent and the refund is back to `succeeded` ──
+  const p4 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p4.id, p4);
+  const r4 = refund(p4, 600);
+  await seen(db, s, [r4], p4); await step(db, s, { provider: prov }); await later(db, "32 minutes");
+  await step(db, s, { provider: fakeProvider({ answer: "server" }) }); // an uncertain first answer: possibly_sent, attempts 1
+  eq([(await receipt(db, r4.id)).state, (await receipt(db, r4.id)).attempts], ["possibly_sent", 1], "B5 fixture: the receipt is attempted (possibly sent)");
+  r4.status = "failed"; await later(db, "1 minute"); await mirror(db, s, p4, [r4]); await observe(db);
+  await step(db, s, { provider: prov, readOptions: () => ({ result: "list_failed" }) }); // the failure notice is sent; the receipt's read fails (no retry)
+  eq((await states(db, "kind = 'staff_reversal' and refund_id = $1", [r4.id])), ["staff_reversal:accepted"], "B5 fixture: the failure notice was sent");
+  r4.status = "succeeded"; await later(db, "1 minute"); await mirror(db, s, p4, [r4]);
+  await later(db, "6 minutes"); // past B1's settle interval after the status change, so the pass's own read is current
+  const before4 = custCalls(prov);
+  const rc4 = (await receipt(db, r4.id)).id;
+  const out4 = await step(db, s, { provider: prov });
+  const io4 = out4.rows.find((x) => x.id === rc4)?.steps.find((x) => x[0] === "begin_io")?.[1];
+  eq([io4?.result, io4?.reason], ["delivery_unknown", "withdrawn_after_attempt"], "B5: _begin_io reached the retry and re-checked the predicate");
+  eq([(await receipt(db, r4.id)).state, (await receipt(db, r4.id)).reason, custCalls(prov) - before4], ["delivery_unknown", "withdrawn_after_attempt", 0],
+    "B5: the retry is no longer allowed: delivery_unknown / withdrawn_after_attempt, no customer provider call");
+});
+
 // @@GROUPS-END@@
 
 // ── the dispatch ────────────────────────────────────────────────────────────────────────────────────────────

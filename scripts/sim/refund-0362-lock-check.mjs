@@ -36,7 +36,14 @@
  * reset; rolled back) against B1's F5, F5 + F6 and F8 in both start orders, with the waits observed. [GG1] L21 races the
  * turn-on `notices_set(true)` in batches of ONE (the constant re-emitted inside that rolled-back session) over A < B of
  * one quote (B the newer sighting) against the REAL 0303 attach, both orders; it turns notices OFF and ON again with the
- * real statement (committed, 2 more transitions per order, SIM ONLY). L20's F8 is its PROBE
+ * real statement (committed, 2 more transitions per order, SIM ONLY). [HH1] (c) L22 proves GG6's two-session fallback
+ * with the REAL _begin_io (a leased, scheduled receipt and a fresh complete read: a fixture write with its update guard
+ * off for that one row, and the 0359 check's observation time travel, restored right after): L22a the payer's address
+ * moves while another session holds the payment row: _begin_io's pre-check misses it, it WAITS at the payment row and
+ * answers `deferred`, finishing while a third session still holds the tell's users row FOR UPDATE (never blocked by it);
+ * L22b the move committed first: it WAITS at that users row while a probe takes the payment row NOWAIT, then records
+ * recipient_changed + the tell. Both roll back; the house switch reads `off` on the sim and is set `live` inside the
+ * _begin_io transaction only. L20's F8 is its PROBE
  * (the real body to its first answer, holding users SH + payments NKU), which needs parts_ready() true: a B3 stand-in
  * `catering_refund_b3_ready()` is CREATED for L20 only and DROPPED right after (and by the cleanup if a step failed).
  * PRE-FLIGHT (read-only): the sim only; 0359 and 0362 installed; 0362 intact (installed() true) with notices OFF;
@@ -208,6 +215,45 @@ const reserveProbeBody = (f, i) => capture(callInto(`public.catering_refund_rese
 const B3_STAND_IN_SQL = `begin; create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$; commit;`;
 const B3_DROP_SQL = `begin; drop function public.catering_refund_b3_ready(); commit;`;
 
+/** [HH1] (c) L22's fixture (owner, SIM ONLY, committed): B1's observation ON and live with payment i's dirty stamp old (the
+ *  0359 check's settleSQL time travel), then receipt n (born `new`, or `suppressed / email_off` where the house switch
+ *  reads off, as on the sim) decided and scheduled past its hold and LEASED to `claim` (its
+ *  update guard off for that ONE write, installed() re-asserted: else rollback). The cleanup deletes it; the observation
+ *  row is restored right after L22 and again by the cleanup. */
+const armL22SQL = (f, n, claim, i = 5) => `begin;
+  update public.catering_refund_observation set observe_on = true, transitioned_at = clock_timestamp() - interval '20 minutes',
+    resumed_at = case when resumed_at is null then null else clock_timestamp() - interval '20 minutes' end,
+    last_claim_at = clock_timestamp() - interval '1 minute', last_claim_transitions = transitions, lease_until = null where id;
+  update public.catering_refund_payment_state set dirty_since = clock_timestamp() - interval '20 minutes'
+   where payment_id = ${q(f.p[i])} and dirty_since is not null;
+  alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+  update public.catering_refund_notices d set state = 'scheduled', reason = null, recipient_address = a.addr,
+         recipient_fp = public.catering_refund_notice_fp(a.addr), allowlist_outcome = 'open', payer_customer_id = ${q(f.cust)},
+         recipient_decided_at = clock_timestamp() - interval '2 hours', amount_cents = 1000, currency = 'usd',
+         first_success_seen_at = clock_timestamp() - interval '2 hours', send_not_before = clock_timestamp() - interval '90 minutes',
+         lease_claim = ${q(claim)}, lease_until = clock_timestamp() + interval '20 minutes'
+    from (select public.catering_refund_notice_address(c.email) as addr from public.catering_customers c where c.id = ${q(f.cust)}) a
+   where d.id = ${q(n)} and d.kind = 'customer_receipt' and d.attempts = 0 and d.state in ('new', 'suppressed');
+  do $one$ begin if (select count(*) from public.catering_refund_notices where id = ${q(n)} and state = 'scheduled' and lease_claim = ${q(claim)}) <> 1 then
+    raise exception 'L22 fixture: receipt not armed'; end if; end $one$;
+  alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
+  do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'L22 fixture: installed() false'; end if; end $inst$;
+  commit;`;
+/** [HH1] (c) H: the payer's address moves (uncommitted) while payment i is held FOR NO KEY UPDATE; H sleeps, then COMMITS. */
+const moveHoldBody = (f, i, email) => capture(`update public.catering_customers set email = ${q(email)} where id = ${q(f.cust)};
+    perform 1 from public.catering_payments where id = ${q(f.p[i])} for no key update; r := jsonb_build_object('moved', true);`);
+/** [HH1] (c) A: the REAL _begin_io with the real claim and a fresh read token, as service_role. The house switch reads `off`
+ *  on the sim: it is set `live` INSIDE this transaction only (rolled back with it). Its answer, then (as the owner) the
+ *  row's state and the tell rows of its refund, both read inside the same transaction. */
+const ioL22Body = (n, claim, token) => `update public.report_settings set value = to_jsonb('live'::text)
+     where key = 'digest_delivery_mode' and value is distinct from to_jsonb('live'::text);
+    set local role ${SVC};
+    ${capture(callInto(`public.catering_refund_notice_begin_io(${q(n)}::uuid, ${q(claim)}::uuid, ${q(token)}::uuid, 'open', 'x@example.test', '{}'::jsonb, 'x', null, '0123456789abcdef', null)`))};
+    reset role;
+    do $facts$ begin perform set_config('${OUT}', (coalesce(current_setting('${OUT}', true), '{}')::jsonb || jsonb_build_object('facts', jsonb_build_object(
+      'row_state', (select d.state from public.catering_refund_notices d where d.id = ${q(n)}),
+      'tells', (select count(*) from public.catering_refund_notices t join public.catering_refund_notices d on d.refund_id = t.refund_id
+                 where d.id = ${q(n)} and t.kind = 'staff_tell_customer'))))::text, true); end $facts$`;
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
     last_pass_complete = null where id`;
@@ -502,6 +548,87 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
         await tx(`L21${order[0]}-on`, noticesSetBody(true), null);
         return `blocked=${x.blocked} batches=${b?.ok?.baseline_batches ?? '-'}`;
       });
+    }
+    // ── [HH1] (c) GG6's two-session fallback, both orders, observed waits: a payer move first visible UNDER the payment
+    //    lock defers WITHOUT a late users lock; a move visible at the pre-check takes the users row BEFORE the payment row ──
+    {
+      const claimL22 = randomUUID();
+      const moved = `moved-${f.tag.toLowerCase()}@example.test`, original = `customer-${f.tag.toLowerCase()}@example.test`;
+      const setEmail = e => query(`begin; update public.catering_customers set email = ${q(e)} where id = ${q(f.cust)}; commit;`);
+      const sleeping = name => `select exists(select 1 from pg_stat_activity where application_name=${q(name)} and wait_event='PgSleep') as v`;
+      const blockedBy = (racer, holder) => `select exists(select 1 from pg_stat_activity h join pg_stat_activity r on h.pid = any(pg_blocking_pids(r.pid))
+          where h.application_name=${q(holder)} and r.application_name=${q(racer)}) as v`;
+      const waitFor = async sql => { for (let i = 0; i < 60; i++) { if ((await query(sql))[0]?.v === true) return true; await pause(100); } return false; };
+      const freshToken = async tag => {
+        const rd = await tx(`L22${tag}-read`, readBody(f, 5, byPay.get(5) ?? []), SVC);
+        assert.ok(rd?.ok?.read_token, `fixture: a fresh complete read of payment 5 (${JSON.stringify(rd)?.slice(0, 300)})`);
+        return rd.ok.read_token;
+      };
+      await step('L22 fixture [HH1] (c) (SIM ONLY, owner): receipt N5 decided, scheduled past its hold and leased (its guard off for that ONE write, installed() re-asserted); B1\'s observation ON and live, payment 5\'s dirty stamp old (the 0359 check\'s time travel), so a fresh complete read makes it known', async () => {
+        await query(armL22SQL(f, N5, claimL22));
+        return `claim=${claimL22}`;
+      });
+      await step('L22a [HH1] (c) the fallback: the payer\'s address moves while ANOTHER session holds payment 5; _begin_io\'s pre-check misses it, WAITS at the payment row, sees the move under the lock and DEFERS (one evaluation), finishing while a third session still holds the tell\'s users row FOR UPDATE: no late users lock', async () => {
+        const token = await freshToken('a');
+        const names = { c: `${f.tag}-L22a-c`, h: `${f.tag}-L22a-h`, a: `${f.tag}-L22a-a` };
+        try {
+          if (selfTest) {
+            await query(transactionSQL(names.c, usersLockBody(f.mgr), { hold: true, sleep: 0, end: 'rollback' }));
+            await query(transactionSQL(names.h, moveHoldBody(f, 5, moved), { hold: true, sleep: 0, end: 'commit' }));
+            const out = parseOut(await query(transactionSQL(names.a, ioL22Body(N5, claimL22, token), { end: 'rollback' })));
+            assert.ok(['deferred', 'suppressed'].includes(out?.ok?.result), `self-test answer (${JSON.stringify(out)?.slice(0, 300)})`);
+            return `self-test: ${out?.ok?.result} (one session: the move is committed before the pre-check; no wait observable)`;
+          }
+          const cp = settled(query(transactionSQL(names.c, usersLockBody(f.mgr), { hold: true, sleep: 16, end: 'rollback' })));
+          assert.ok(await waitFor(sleeping(names.c)), 'C must hold the users row FOR UPDATE and sleep');
+          const hp = settled(query(transactionSQL(names.h, moveHoldBody(f, 5, moved), { hold: true, end: 'commit' })));
+          assert.ok(await waitFor(sleeping(names.h)), 'H must hold payment 5 (the move uncommitted) and sleep');
+          const t0 = Date.now();
+          let done = false;
+          const ap = settled(query(transactionSQL(names.a, ioL22Body(N5, claimL22, token), { end: 'rollback' }))).finally(() => { done = true; });
+          const blockedH = await waitFor(blockedBy(names.a, names.h));
+          let blockedC = false;
+          while (!done) { if ((await query(blockedBy(names.a, names.c)))[0]?.v === true) blockedC = true; await pause(150); }
+          const a = await ap, ms = Date.now() - t0;
+          const cStill = (await query(sleeping(names.c)))[0]?.v === true;
+          const [h, c] = await Promise.all([hp, cp]);
+          assert.ok(a.ok && h.ok && c.ok, `a session failed (${a.error ?? h.error ?? c.error})`);
+          const out = parseOut(a.rows);
+          assert.ok(blockedH, '_begin_io must have WAITED at the payment row held by H');
+          assert.equal(blockedC, false, '_begin_io must never wait on the users row (no late users lock)');
+          assert.ok(cStill, '_begin_io finished while C still held the users row FOR UPDATE');
+          assert.equal(out?.ok?.result, 'deferred', `the move first seen under the lock defers (${JSON.stringify(out)?.slice(0, 300)})`);
+          assert.deepEqual([out?.facts?.row_state, Number(out?.facts?.tells)], ['deferred', 0], `deferred, no tell recorded (${JSON.stringify(out?.facts)})`);
+          return `blockedByPaymentHolder=true blockedByUsersHolder=false elapsed=${ms}ms answer=deferred tells=0 (rolled back)`;
+        } finally { await setEmail(original); }
+      });
+      await step('L22b [HH1] (c) the other order: the move is committed FIRST; _begin_io\'s pre-check sees it and WAITS at the tell\'s users row (held FOR UPDATE) holding NO payment lock (a probe takes payment 5 NOWAIT meanwhile), then records recipient_changed + the tell in its transaction (rolled back)', async () => {
+        const token = await freshToken('b');
+        const names = { c: `${f.tag}-L22b-c`, a: `${f.tag}-L22b-a` };
+        await setEmail(moved);
+        try {
+          if (selfTest) {
+            const out = parseOut(await query(transactionSQL(names.a, ioL22Body(N5, claimL22, token), { end: 'rollback' })));
+            assert.deepEqual([out?.ok?.result, out?.ok?.reason], ['suppressed', 'recipient_changed'], `self-test answer (${JSON.stringify(out)?.slice(0, 300)})`);
+            assert.ok(Number(out?.facts?.tells) >= 1, 'the tell is recorded in the same transaction');
+            return 'self-test: suppressed / recipient_changed + the tell (one session: no wait observable)';
+          }
+          const cp = settled(query(transactionSQL(names.c, usersLockBody(f.mgr), { hold: true, end: 'rollback' })));
+          assert.ok(await waitFor(sleeping(names.c)), 'C must hold the users row FOR UPDATE and sleep');
+          const ap = settled(query(transactionSQL(names.a, ioL22Body(N5, claimL22, token), { end: 'rollback' })));
+          const blockedC = await waitFor(blockedBy(names.a, names.c));
+          const probe = await tx('L22b-probe', capture(`perform 1 from public.catering_payments where id = ${q(f.p[5])} for no key update nowait; r := jsonb_build_object('free', true);`), null, 'rollback');
+          const [a, c] = await Promise.all([ap, cp]);
+          assert.ok(a.ok && c.ok, `a session failed (${a.error ?? c.error})`);
+          const out = parseOut(a.rows);
+          assert.ok(blockedC, '_begin_io must have WAITED at the users row held by C (users BEFORE the payment row)');
+          assert.equal(probe?.ok?.free, true, `while it waited it held NO payment lock: the probe took payment 5 NOWAIT (${JSON.stringify(probe)?.slice(0, 200)})`);
+          assert.deepEqual([out?.ok?.result, out?.ok?.reason], ['suppressed', 'recipient_changed'], `the move seen at the pre-check (${JSON.stringify(out)?.slice(0, 300)})`);
+          assert.ok(Number(out?.facts?.tells) >= 1, `the tell recorded in the SAME transaction (${JSON.stringify(out?.facts)})`);
+          return `blockedByUsersHolder=true paymentFreeWhileWaiting=true answer=suppressed/recipient_changed tells=${out?.facts?.tells} (rolled back)`;
+        } finally { await setEmail(original); }
+      });
+      await step('L22 after: B1\'s observation row back to its install state', async () => { await query(`begin; ${RESTORE_OBSERVATION}; commit;`); });
     }
     await step('_begin vs B1 F13 sweep_begin: PROCEEDS (the scan reads B1 rows by MVCC)', async () => {
       const x = await proceed({ body: beginBody(), role: SVC }, { body: sweepBody(), role: SVC, end: 'rollback' }, 'BF13');

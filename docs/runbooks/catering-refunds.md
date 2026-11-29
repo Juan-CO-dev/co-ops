@@ -455,7 +455,7 @@ Part B3 (the digest, 0363) is a separate PR after this one.
 | Database | 0362 installed and intact | missing: 503 `notices_unavailable`; drifted: `install_drift`, nothing sent |
 | **Operator record (THE AUTHORITY)** | `select public.catering_refund_notices_set(true);` (owner only, CC) | nothing is decided or sent; every send attempt answers `notices_off` |
 | House delivery switch | `report_settings.digest_delivery_mode` = `live` (read in the SAME statement that creates each email row, and again before every send) | an email row born while it reads anything else (`off`, `preview`, missing, not a string) is `suppressed` / `email_off` for good |
-| Customer allowlist | `CATERING_REFUND_EMAIL_ALLOWLIST` (unset or empty = closed; `*` = everyone; a list = exactly those; every entry is `*` or an address the database itself would accept, so one malformed entry, a tab, a line break or any other control character inside an entry closes the whole list), then `PORTAL_MAGIC_LINK_ALLOWLIST` | the receipt is `suppressed` with the first closed reason |
+| Customer allowlist | `CATERING_REFUND_EMAIL_ALLOWLIST` (unset or empty = closed; `*` = everyone; a list = exactly those; every entry is `*` or a plain-ASCII address the database itself would accept, so one malformed entry, a tab, a line break, any other control character, or ANY character outside plain ASCII (an accented letter, a dotted capital I) inside an entry closes the whole list), then `PORTAL_MAGIC_LINK_ALLOWLIST` | the receipt is `suppressed` with the first closed reason |
 | Staff switch | `CATERING_REFUND_STAFF_EMAIL=1` | staff notices `suppressed` / `staff_email_off` |
 | Reply-to (Juan Q2) | `CATERING_REFUND_REPLY_TO` (ONE address for both shops) | no reply-to header; the receipt is still sent and ends "Questions? Contact <shop>." |
 
@@ -490,8 +490,10 @@ hold, an undecided row at 72 hours, a "may have been sent" row at 23 hours: each
 email and no Stripe call). An answer from a send that had started before OFF is still recorded. The "Tell the
 customer" staff item of a receipt that ended while OFF is raised at the first pass after ON (while ON, it is raised in
 the SAME pass that ended the receipt). When a receipt ends because the customer or their address changed, its staff item
-is recorded in the same step that ends it, so an OFF recorded in between never loses it: it waits and is sent at the
-next ON. The inventory counts the "may have been sent" rows while OFF, and keeps a running
+is recorded in the same step that ends it, so an OFF recorded in between never loses it: however long notices stay
+OFF, no dated end runs on that item while they are OFF, and its 72-hour dated end counts from the first ON after it was
+recorded (and again from every later ON while it is still unsent), so it is sent at the next ON. (With notices ON and
+`CATERING_REFUNDS_OBSERVE` unset, it ends like any other row: 72 hours from the later of its creation and the last ON.) The inventory counts the "may have been sent" rows while OFF, and keeps a running
 count, by state and reason, of every row the dated ends settled while OFF or paused ("Settled while refund email was OFF
 or paused"). With `CATERING_REFUNDS_OBSERVE` unset the cron runs the same dated ends only.
 
@@ -514,7 +516,10 @@ was withheld (it failed or was canceled first), or whose failure notice was sent
 raises a staff notice "Refund now succeeded" ("We did not email the customer that it succeeded."). The customer is never
 emailed about it (Juan Q1): if the failure notice went out while the customer's receipt was still waiting to be decided,
 that receipt is closed in the same step that raises the "now succeeded" notice ("staff were told this refund failed"), so
-it can never be sent later.
+it can never be sent later. Until that step runs (B2's next look at the refund), nothing schedules or sends it: deciding
+it, moving it from waiting to scheduled, and admitting it to send each check first whether a failure notice went out (or
+a receipt of that refund was withheld) and, if so, leave it untouched; a resend of a receipt that may already have
+gone out is stopped too (it shows "may have been sent").
 
 ### B2.6 What each email says and to whom
 
