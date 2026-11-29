@@ -58,7 +58,8 @@ export async function literals(db) {
                         '|' order by k.conrelid::regclass::text, k.conname)) as v
     from pg_constraint k
    where k.conrelid in ('public.catering_refund_notice_control'::regclass, 'public.catering_refund_notice_occurrences'::regclass,
-                        'public.catering_refund_notices'::regclass)`);
+                        'public.catering_refund_notices'::regclass)
+     and k.contype <> 'n'`);
   const functions = await one(`select string_agg(x.line, ';' order by x.line) as v from (
     select p.proname || '(' || oidvectortypes(p.proargtypes) || '):' || case when p.prosecdef then 'definer' else 'invoker' end
            || ':' || case
