@@ -200,6 +200,6 @@ export function renderStaffNotice(i: StaffInput): Rendered {
 
 /** The staff link (A-20): the quotes page opens that quote's detail panel and its refund panel. */
 export function staffQuoteLink(origin: string | null, quoteId: string | null): string | null {
-  if (!origin || !quoteId || !/^[0-9a-f-]{36}$/i.test(quoteId)) return null;
+  if (!origin || !quoteId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(quoteId)) return null;
   return `${origin.replace(/\/+$/, "")}/catering/quotes?quote=${quoteId}`;
 }

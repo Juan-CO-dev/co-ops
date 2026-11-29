@@ -1,0 +1,278 @@
+/**
+ * Catering refunds Part B2 — the client-safe contract (lib/catering/refund-notices-shared.ts): the env decisions, the
+ * one reply-to, the panel line, the reason groups, the settle outcome, and the TWINS with 0362's SQL (the recipient
+ * table parsed from the migration text; the status classes and the tells table EXECUTED on PGlite carrying the real
+ * 0362). Synthetic values only; no network, no email.
+ */
+import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { PGliteInterface as PGlite } from "@electric-sql/pglite";
+
+import {
+  REFUND_NOTICE_KINDS,
+  REFUND_NOTICE_REASONS,
+  REFUND_NOTICE_RECIPIENT_ROWS,
+  REFUND_NOTICE_STATES,
+  REFUND_NOTICE_TERMINAL,
+  RESEND_DEFINITE_REFUSALS,
+  refundCustomerEmailLine,
+  refundNoticeDelivery,
+  refundNoticeReasonGroup,
+  refundNoticeStatusClass,
+  refundNoticeStatusWord,
+  refundNoticeTells,
+  refundReplyTo,
+  refundSettleOutcome,
+  refundStaffDelivery,
+  type RefundCustomerEmailLine,
+  type RefundNoticeReasonGroup,
+} from "@/lib/catering/refund-notices-shared";
+import en from "@/lib/i18n/en.json";
+import es from "@/lib/i18n/es.json";
+import { notices } from "./helpers/refund-notices-pglite";
+
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
+const EN = en as Record<string, string>;
+const ES = es as Record<string, string>;
+const M0362 = readFileSync("supabase/migrations/0362_catering_refund_notices.sql", "utf8").replace(/\r\n/g, "\n");
+
+/** The body of one `create function public.<name>(...)` of 0362, from its header to the closing `$$;`. */
+function sqlFunction(name: string): string {
+  const start = M0362.indexOf(`create function public.${name}(`);
+  expect(start, name).toBeGreaterThanOrEqual(0);
+  const end = M0362.indexOf("$$;", start);
+  expect(end, name).toBeGreaterThan(start);
+  return M0362.slice(start, end);
+}
+
+// ── The env decisions [B2-1] [B2-10] ──────────────────────────────────────────────────────────────────────
+describe("refundNoticeDelivery: the customer allowlists on the exact address [B2-1] [B2-10]", () => {
+  const PAT = "pat@example.test";
+  const cases: Array<[string, { allowlist: string | undefined; portalAllowlist: string | undefined; email: string | null }, string]> = [
+    ["allowlist unset", { allowlist: undefined, portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["allowlist empty", { allowlist: "", portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["allowlist blank", { allowlist: "   ", portalAllowlist: "*", email: PAT }, "allowlist_closed"],
+    ["* and the portal allowlist open", { allowlist: "*", portalAllowlist: "*", email: PAT }, "open"],
+    ["* but the portal allowlist names someone else", { allowlist: "*", portalAllowlist: "other@example.test", email: PAT }, "portal_allowlist"],
+    ["* but the portal allowlist empty (closed)", { allowlist: "*", portalAllowlist: "", email: PAT }, "portal_allowlist"],
+    ["* and the portal allowlist unset (its own default, not this customer)", { allowlist: "*", portalAllowlist: undefined, email: PAT }, "portal_allowlist"],
+    ["an explicit list that names the address", { allowlist: "x@example.test, pat@example.test", portalAllowlist: "*", email: PAT }, "open"],
+    ["an explicit list, matched case-insensitively", { allowlist: " PAT@EXAMPLE.TEST ", portalAllowlist: "*", email: "Pat@Example.Test" }, "open"],
+    ["an explicit list that does not name the address", { allowlist: "x@example.test", portalAllowlist: "*", email: PAT }, "not_allowlisted"],
+    ["listed, but not on the portal allowlist", { allowlist: PAT, portalAllowlist: "x@example.test", email: PAT }, "portal_allowlist"],
+    ["no address (null), even with *", { allowlist: "*", portalAllowlist: "*", email: null }, "allowlist_closed"],
+    ["no address (empty), even with *", { allowlist: "*", portalAllowlist: "*", email: "" }, "allowlist_closed"],
+  ];
+  it.each(cases)("[B2-1] [B2-10] %s", (_name, input, expected) => {
+    expect(refundNoticeDelivery(input)).toBe(expected);
+  });
+});
+
+describe("refundStaffDelivery: only exactly \"1\" opens [B2-1]", () => {
+  it("[B2-1] \"1\" is open; anything else is staff_email_off", () => {
+    expect(refundStaffDelivery({ staffSwitch: "1" })).toBe("open");
+    for (const v of [undefined, "", "0", " 1", "1 ", "true", "yes", "on", "11"]) {
+      expect([v, refundStaffDelivery({ staffSwitch: v })]).toEqual([v, "staff_email_off"]);
+    }
+  });
+});
+
+// ── The ONE reply-to [B2-17] [Juan Q2] ────────────────────────────────────────────────────────────────────
+describe("refundReplyTo: one env CATERING_REFUND_REPLY_TO [B2-17] [Juan Q2]", () => {
+  it("[B2-17] unset or empty -> null (no header)", () => {
+    expect(refundReplyTo({})).toBeNull();
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO: "" })).toBeNull();
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO: "   " })).toBeNull();
+  });
+  it("[B2-17] [Juan Q2] whitespace and upper case are trimmed and lowercased", () => {
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO: "  Refund@Example.TEST \n" })).toBe("refund@example.test");
+  });
+  it("[B2-17] an invalid value -> null (no header; the send still goes)", () => {
+    for (const v of ["refund.example.test", "a@b@example.test", "re fund@example.test", "a@example.test,b@example.test",
+      "a@example.test b@example.test", "Refunds <refund@example.test>", `${"a".repeat(250)}@example.test`, "refund@localhost"]) {
+      expect([v, refundReplyTo({ CATERING_REFUND_REPLY_TO: v })]).toEqual([v, null]);
+    }
+  });
+  it("[B2-17] 254 characters is accepted, 255 is not", () => {
+    const at254 = `${"a".repeat(254 - "@example.test".length)}@example.test`;
+    expect(at254.length).toBe(254);
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO: at254 })).toBe(at254);
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO: `a${at254}` })).toBeNull();
+  });
+  it("[Juan Q2] reads exactly one env name", () => {
+    expect(refundReplyTo({ CATERING_REFUND_REPLY_TO_S1: "refund@example.test", REPLY_TO: "refund@example.test" })).toBeNull();
+  });
+});
+
+// ── The twins with the SQL [AA7] [BB8] [B2-21] ────────────────────────────────────────────────────────────
+describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
+  let db: PGlite;
+  beforeAll(async () => {
+    db = await notices.base();
+  });
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  it("[AA7] REFUND_NOTICE_RECIPIENT_ROWS equals the CASE of catering_refund_notice_recipient_row", () => {
+    const body = sqlFunction("catering_refund_notice_recipient_row");
+    const parsed: Record<string, string> = {};
+    for (const m of body.matchAll(/when p_kind in \(([^)]*)\) then '([A-Z])'/g)) {
+      for (const k of m[1]!.split(",")) parsed[k.trim().replace(/^'|'$/g, "")] = m[2]!;
+    }
+    for (const m of body.matchAll(/when p_kind = '([a-z_]+)' then '([A-Z])'/g)) parsed[m[1]!] = m[2]!;
+    expect(Object.keys(parsed).length).toBeGreaterThan(0);
+    expect(parsed).toEqual({ ...REFUND_NOTICE_RECIPIENT_ROWS });
+    expect(Object.keys(REFUND_NOTICE_RECIPIENT_ROWS).sort()).toEqual([...REFUND_NOTICE_KINDS].sort());
+  });
+
+  it("[AA7] the SQL table, executed, gives the same row for every kind (and null for an unknown kind)", async () => {
+    for (const k of [...REFUND_NOTICE_KINDS, "staff_something_new"]) {
+      const r = await db.query<{ r: string | null }>("select public.catering_refund_notice_recipient_row($1) as r", [k]);
+      expect([k, r.rows[0]!.r]).toEqual([k, (REFUND_NOTICE_RECIPIENT_ROWS as Record<string, string>)[k] ?? null]);
+    }
+  });
+
+  it("[BB8] refundNoticeStatusClass / refundNoticeStatusWord agree with the SQL on every value", async () => {
+    const values = ["succeeded", "pending", null, "requires_action", "failed", "canceled", "something_unknown", ""];
+    for (const v of values) {
+      const r = await db.query<{ c: string; w: string }>(
+        "select public.catering_refund_notice_status_class($1) c, public.catering_refund_notice_status_word($1) w", [v]);
+      expect([v, r.rows[0]]).toEqual([v, { c: refundNoticeStatusClass(v), w: refundNoticeStatusWord(v) }]);
+    }
+    // and the expected values themselves
+    expect(values.map((v) => refundNoticeStatusClass(v))).toEqual(["success", "waiting", "waiting", "waiting", "final_failure", "final_failure", "waiting", "waiting"]);
+    expect(values.map((v) => refundNoticeStatusWord(v))).toEqual(["succeeded", "processing", "processing", "needs_action", "failed", "canceled", "unknown", "unknown"]);
+  });
+
+  it("[B2-21] refundNoticeTells equals catering_refund_notice_tells for every (state, reason) pair", async () => {
+    const pairs: Array<[string, string | null]> = [];
+    for (const [state, reasons] of Object.entries(REFUND_NOTICE_REASONS)) for (const r of reasons) pairs.push([state, r]);
+    for (const s of ["accepted", "obsolete", "no_recipient", "too_late", "send_failed", "new", "held", "suppressed", "timeout", "delivery_unknown"]) pairs.push([s, null]);
+    pairs.push(["suppressed", "something_unknown"]);
+    for (const [state, reason] of pairs) {
+      const r = await db.query<{ t: boolean }>("select public.catering_refund_notice_tells($1, $2) as t", [state, reason]);
+      expect([state, reason, r.rows[0]!.t]).toEqual([state, reason, refundNoticeTells(state, reason)]);
+    }
+    // a few rows of 2.3b pinned by value
+    expect(refundNoticeTells("suppressed", "no_address")).toBe(true);
+    expect(refundNoticeTells("suppressed", "email_off")).toBe(false);
+    expect(refundNoticeTells("suppressed", "recipient_unauthorized")).toBe(false);
+    expect(refundNoticeTells("withheld", "refund_failed")).toBe(false);
+    expect(refundNoticeTells("send_failed", null)).toBe(true);
+  });
+});
+
+// ── The panel line and the reason groups [B2-18] ──────────────────────────────────────────────────────────
+describe("refundCustomerEmailLine for every receipt state and the baseline [B2-18]", () => {
+  const AT = "2026-11-29T15:00:00Z";
+  const SETTLED = "2026-11-29T15:05:00Z";
+  const row = (receipt_state: string | null, receipt_reason: string | null = null, baseline = false) =>
+    ({ baseline, receipt_state, receipt_reason, send_not_before: AT, settled_at: SETTLED });
+
+  it("[B2-18] the baseline wins over any state", () => {
+    for (const s of [null, ...REFUND_NOTICE_STATES]) expect(refundCustomerEmailLine(row(s, null, true))).toEqual({ key: "baseline" });
+  });
+  it("[B2-18] every state maps to its line", () => {
+    const expected: Record<string, RefundCustomerEmailLine> = {
+      new: { key: "waiting" }, held: { key: "waiting" }, deferred: { key: "waiting" },
+      scheduled: { key: "will_send", at: AT },
+      possibly_sent: { key: "sending" },
+      accepted: { key: "sent", at: SETTLED },
+      delivery_unknown: { key: "maybe_sent" },
+      suppressed: { key: "not_sent", group: "who" },
+      withheld: { key: "not_sent", group: "refund_failed" },
+      obsolete: { key: "not_sent", group: "not_shown" },
+      no_recipient: { key: "not_sent", group: "nobody" },
+      timeout: { key: "not_sent", group: "checked_in_time" },
+      too_late: { key: "not_sent", group: "too_late" },
+      send_failed: { key: "not_sent", group: "refused" },
+    };
+    expect(Object.keys(expected).sort()).toEqual([...REFUND_NOTICE_STATES].sort());
+    for (const s of REFUND_NOTICE_STATES) expect([s, refundCustomerEmailLine(row(s))]).toEqual([s, expected[s]]);
+    expect(refundCustomerEmailLine(row(null))).toEqual({ key: "none" });
+  });
+  it("[B2-18] a not-sent line carries the group of its reason", () => {
+    expect(refundCustomerEmailLine(row("suppressed", "allowlist_closed"))).toEqual({ key: "not_sent", group: "not_on" });
+    expect(refundCustomerEmailLine(row("suppressed", "refund_changed"))).toEqual({ key: "not_sent", group: "changed" });
+    expect(refundCustomerEmailLine(row("withheld", "refund_canceled"))).toEqual({ key: "not_sent", group: "refund_canceled" });
+    expect(refundCustomerEmailLine(row("something_new"))).toEqual({ key: "not_sent", group: "not_shown" });
+  });
+});
+
+describe("refundNoticeReasonGroup: a group for every terminal, each with en AND es words [B2-18]", () => {
+  const expected: Record<string, Record<string, RefundNoticeReasonGroup>> = {
+    suppressed: {
+      email_off: "not_on", allowlist_closed: "not_on", not_allowlisted: "not_on", portal_allowlist: "not_on", staff_email_off: "not_on",
+      no_payer: "who", payer_mismatch: "who", shop_mismatch: "who", no_live_revision: "who", no_address: "who", customer_inactive: "who",
+      recipient_changed: "changed", refund_changed: "changed", payment_ineligible: "changed",
+      recipient_unauthorized: "unauthorized",
+    },
+    withheld: { refund_failed: "refund_failed", refund_canceled: "refund_canceled" },
+    timeout: { evaluation_timeout: "checked_in_time", held_too_long: "checked_in_time" },
+    delivery_unknown: { cutoff_reached: "maybe_sent", withdrawn_after_attempt: "maybe_sent", provider_context_changed: "maybe_sent",
+      envelope_changed: "maybe_sent", key_conflict: "maybe_sent" },
+  };
+  it("[B2-18] every (state, reason) of REFUND_NOTICE_REASONS has its group", () => {
+    for (const [state, reasons] of Object.entries(REFUND_NOTICE_REASONS)) {
+      expect(Object.keys(expected[state]!).sort(), state).toEqual([...reasons].sort());
+      for (const r of reasons) expect([state, r, refundNoticeReasonGroup(state, r)]).toEqual([state, r, expected[state]![r]]);
+    }
+  });
+  it("[B2-18] the terminals without a reason, and a non-terminal", () => {
+    expect(refundNoticeReasonGroup("accepted", null)).toBe("sent");
+    expect(refundNoticeReasonGroup("obsolete", null)).toBe("not_shown");
+    expect(refundNoticeReasonGroup("no_recipient", null)).toBe("nobody");
+    expect(refundNoticeReasonGroup("too_late", null)).toBe("too_late");
+    expect(refundNoticeReasonGroup("send_failed", null)).toBe("refused");
+    for (const s of ["new", "held", "scheduled", "deferred", "possibly_sent"]) expect(refundNoticeReasonGroup(s, null)).toBeNull();
+  });
+  it("[B2-18] every group of every terminal has en and es keys catering.refunds.notice.reason.<group>", () => {
+    const groups = new Set<string>();
+    for (const state of REFUND_NOTICE_TERMINAL) {
+      const reasons = (REFUND_NOTICE_REASONS as Record<string, readonly string[]>)[state] ?? [null];
+      for (const r of reasons) {
+        const g = refundNoticeReasonGroup(state, r);
+        expect([state, r, g === null]).toEqual([state, r, false]);
+        groups.add(g!);
+      }
+    }
+    expect(groups.size).toBe(13);
+    for (const g of groups) {
+      const key = `catering.refunds.notice.reason.${g}`;
+      expect([key, typeof EN[key], typeof ES[key]]).toEqual([key, "string", "string"]);
+      expect(EN[key]!.trim(), key).not.toBe("");
+      expect(ES[key]!.trim(), key).not.toBe("");
+    }
+  });
+});
+
+// ── Resend's answer -> settle [B2-11] ─────────────────────────────────────────────────────────────────────
+describe("refundSettleOutcome [B2-11]", () => {
+  it("[B2-11] an id is accepted", () => {
+    expect(refundSettleOutcome({ id: "msg_synthetic_1" })).toBe("accepted");
+  });
+  it("[B2-11] invalid_idempotent_request is a conflict", () => {
+    expect(refundSettleOutcome({ error: "conflict", code: "invalid_idempotent_request" })).toBe("conflict");
+  });
+  it.each([...RESEND_DEFINITE_REFUSALS])("[B2-11] %s is a definite refusal", (code) => {
+    expect(refundSettleOutcome({ error: "refused", code })).toBe("refused");
+  });
+  it("[B2-11] everything else is uncertain (nothing assumed)", () => {
+    for (const code of ["concurrent_idempotent_requests", "resource_locked", "rate_limit_exceeded", "daily_quota_exceeded", "application_error",
+      "service_unavailable", "dns_lookup_failed", "something_new"]) {
+      expect([code, refundSettleOutcome({ error: "x", code })]).toEqual([code, "uncertain"]);
+    }
+    expect(refundSettleOutcome({ error: "x" })).toBe("uncertain");
+    expect(refundSettleOutcome({ id: "" })).toBe("uncertain");
+    expect(refundSettleOutcome(null)).toBe("uncertain");
+    expect(refundSettleOutcome(undefined)).toBe("uncertain");
+  });
+  it("[B2-11] the refusal list is closed and has no retryable code", () => {
+    expect(new Set(RESEND_DEFINITE_REFUSALS).size).toBe(RESEND_DEFINITE_REFUSALS.length);
+    for (const c of ["concurrent_idempotent_requests", "invalid_idempotent_request", "resource_locked", "rate_limit_exceeded", "application_error", "service_unavailable"]) {
+      expect(RESEND_DEFINITE_REFUSALS).not.toContain(c);
+    }
+  });
+});

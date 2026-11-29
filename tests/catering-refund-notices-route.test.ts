@@ -56,6 +56,7 @@ function provider(answer: (n: number) => "accept" | "server" | "refuse" | "hang"
   return { fn, calls, accepted };
 }
 
+/* eslint-disable-next-line @typescript-eslint/no-explicit-any -- the .mjs kit's scene is untyped */
 interface Ctx { db: PGlite; s: any }
 async function setup({ on = true }: { on?: boolean } = {}): Promise<Ctx> {
   const db = await N.base();

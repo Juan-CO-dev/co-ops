@@ -199,7 +199,7 @@ export const refundNoticeIdempotencyKey = (noticeId: string): string => `caterin
  * is `uncertain`: nothing is assumed, the row stays possibly sent.
  */
 export const RESEND_DEFINITE_REFUSALS: readonly string[] = [
-  "invalid_idempotency_key", "validation_error", "missing_api_key", "restricted_api_key", "invalid_permission", "not_found",
+  "invalid_idempotency_key", "validation_error", "missing_api_key", "restricted_api_key", "suspended_api_key", "invalid_permission", "not_found",
   "method_not_allowed", "invalid_attachment", "invalid_parameter", "missing_required_field", "missing_required_parameter",
 ];
 export type RefundSettleOutcome = "accepted" | "refused" | "conflict" | "uncertain";
