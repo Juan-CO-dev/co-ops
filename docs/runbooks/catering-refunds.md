@@ -15,7 +15,7 @@ Part B1 adds a second switch, `CATERING_REFUNDS_OBSERVE=1`, also unset everywher
 | Round 2, Part A | GM and AGM may refund, at a shop they belong to | 0358, APPLIED TO SIM 2026-11-26 UTC (version 20261126055240); APPLIED TO PROD 2026-11-27 UTC (version 20261127204650) |
 | Part B1 (this runbook's PR) | The Stripe mirror: figures read from Stripe, one send per press, staff resolve an unconfirmed send | 0359, NOT YET APPLIED (sim first, then prod on Juan's word; see "Part B1: the Stripe mirror (0359)") |
 | Part B2 (this runbook's B2 PR) | Customer refund receipts and staff refund notices (failed / canceled refunds included) | 0362, NOT YET APPLIED (sim first, then prod on Juan's word; see "Part B2: customer and staff refund email (0362)") |
-| Part B3 | The digest's refund lines | 0363, not built yet. A create stays refused by the database until B2 and B3 are merged and applied. |
+| Part B3 | The digest's refund lines | Pending. A create stays refused by the database until B2 and B3 are merged and applied. |
 
 ## Who may refund
 
@@ -444,7 +444,7 @@ fingerprint (a non-secret hash, never the key).
 Plan `PLAN-refundB23.md` revision 3 section 2, under CC's build rulings BB0-BB11 and Juan's two answers of 2026-11-29:
 **Q1: no automatic customer email when a refund fails or is canceled after the receipt went; staff are told to
 contact the customer. Q2: ONE reply-to address for both shops (`CATERING_REFUND_REPLY_TO`, a `refund@` mailbox).**
-Part B3 (the digest, 0363) is a separate PR after this one.
+Part B3 (the digest) is a separate PR. Migration 0363 is the independent hotfix in PR #654.
 
 ### B2.1 The switches (all must be open for anything to be sent)
 
@@ -490,10 +490,18 @@ hold, an undecided row at 72 hours, a "may have been sent" row at 23 hours: each
 email and no Stripe call). An answer from a send that had started before OFF is still recorded. The "Tell the
 customer" staff item of a receipt that ended while OFF is raised at the first pass after ON (while ON, it is raised in
 the SAME pass that ended the receipt). When a receipt ends because the customer or their address changed, its staff item
-is recorded in the same step that ends it, so an OFF recorded in between never loses it: however long notices stay
-OFF, no dated end runs on that item while they are OFF, and its 72-hour dated end counts from the first ON after it was
-recorded (and again from every later ON while it is still unsent), so it is sent at the next ON. (With notices ON and
-`CATERING_REFUNDS_OBSERVE` unset, it ends like any other row: 72 hours from the later of its creation and the last ON.) The inventory counts the "may have been sent" rows while OFF, and keeps a running
+is recorded in the same step that ends it. The first leasing pass that actually picks a recipient's item while ON
+starts that recipient's 72-hour clock. An unpicked item waits, even if the first leasing pass comes days after ON.
+If the item was picked and notices stay ON throughout, 72 hours without another leasing pass can leave it
+`too_late`. With `CATERING_REFUNDS_OBSERVE` unset, maintenance neither leases nor sends. It can end a previously
+picked item at 72 hours while an unpicked one still waits. Turning notices OFF and back ON retires an earlier
+period's clock. The ordinary eligibility and retry checks still apply.
+
+There is no job-watch email for a stopped notices cron. In Admin → Catering refunds → Notices, check the last pass,
+oldest due item and number overdue by an hour. If “Staff notices not sent” increases, open the refund panel's staff
+entry, check the refund in Stripe and follow “Tell the customer” manually.
+
+The inventory counts the "may have been sent" rows while OFF, and keeps a running
 count, by state and reason, of every row the dated ends settled while OFF or paused ("Settled while refund email was OFF
 or paused"). With `CATERING_REFUNDS_OBSERVE` unset the cron runs the same dated ends only.
 
@@ -512,14 +520,17 @@ back to succeeded"), from the reason recorded on the notice at the moment it was
 first) and compares the next status with that one, never a timestamp. Stripe's documents do not say that a `failed` or
 `canceled` refund never changes again (UNVERIFIED, section B2.11): any later sighting of a status other than
 `succeeded` after a receipt was decided raises the staff notice anyway. **And the other way:** a refund whose receipt
-was withheld (it failed or was canceled first), or whose failure notice was sent, and that B2 later sees `succeeded`,
-raises a staff notice "Refund now succeeded" ("We did not email the customer that it succeeded."). The customer is never
-emailed about it (Juan Q1): if the failure notice went out while the customer's receipt was still waiting to be decided,
-that receipt is closed in the same step that raises the "now succeeded" notice ("staff were told this refund failed"), so
-it can never be sent later. Until that step runs (B2's next look at the refund), nothing schedules or sends it: deciding
-it, moving it from waiting to scheduled, and admitting it to send each check first whether a failure notice went out (or
-a receipt of that refund was withheld) and, if so, leave it untouched; a resend of a receipt that may already have
-gone out is stopped too (it shows "may have been sent").
+was withheld, or for which B2 started sending staff a failure notice, raises a staff notice "Refund now succeeded"
+when B2 next sees success. Starting the failure email records this obligation even if the email service refuses it.
+A live scan checks for success even when the last recorded status was already `succeeded`. The same step raises
+the staff item and withholds any unattempted customer receipt (`failure_notified`). A receipt can no longer be
+scheduled or admitted, including a repeat attempt after the recovery item closes. An earlier accepted receipt
+stays in the history.
+
+If a status change made any recipient's recovery item obsolete, a later success raises a replacement. Someone who
+already received the first recovery may receive the replacement too. An obsolete duplicate of the same mailbox
+alone does not trigger a replacement. A recovery can close even when a recipient had no address, was suppressed,
+timed out, was too late, or the send failed or had an unknown result. Check “Staff notices not sent” for follow-up.
 
 ### B2.6 What each email says and to whom
 
@@ -562,13 +573,14 @@ did not confirm it. Tell them yourself so they are not left guessing."
 Six failed evaluations in six distinct passes AND 24 hours: `timeout` (a tell for a receipt). A receipt not sent within
 72 hours of its hold: `too late` (a tell). Still pending at Stripe after 50 days: `held too long` (a tell). A send whose
 answer was lost: "may have been sent" after 23 hours (Resend keeps an idempotency key 24 hours), never "not sent".
+For an address-change staff item, the 72 hours start at its first lease and apply only in that ON period (B2.4).
 
 ### B2.9 Activation checklist (Juan; replaces "Turning creates on" step by step once B3 exists)
 
 | # | Who | Step | What Juan checks |
 |---|---|---|---|
 | 1 | CC (Juan's word) | 0362 to prod, stamped; the B2 PR merged | the inventory's Notices section: installed, OFF, zero rows |
-| 2 | CC (Juan's word) | 0363 to prod, stamped; the B3 PR merged (Part B3) | `parts_ready()` still false (notices OFF) |
+| 2 | CC (Juan's word) | B3 migration to prod, stamped; the B3 PR merged (Part B3) | `parts_ready()` still false (notices OFF) |
 | 3 | Juan (env; CC sets on his word) | `EMAIL_FROM` (the verified domain); `EMAIL_FROM_TEAM`; **`CATERING_REFUND_REPLY_TO` = the ONE `refund@` address for both shops: CC confirms the exact address with Juan first; no address lives in the repo**; `CATERING_REFUND_EMAIL_ALLOWLIST` (an explicit list first, `*` later); `CATERING_REFUND_STAFF_EMAIL=1`; `PORTAL_MAGIC_LINK_ALLOWLIST`; `digest_delivery_mode = live` | each value's LENGTH (never the value); the inventory says "A reply-to address is set" |
 | 4 | Juan (live switch) | `CATERING_REFUNDS=1` | the panel shows; creates answer "not activated yet"; the notices cron answers `notices_not_recorded` |
 | 5 | CC (Juan's word) | **First prove the provider key** with one NON-refund send from the same deployment (a staff password-reset or digest test to Juan's own address): a wrong or restricted key would make every first refund notice a definite refusal (`send_failed`, final). Then `select public.catering_refund_notices_set(true);` | the key proof was accepted; the baseline counts look like the mirror's refund count (one statement, however many refunds: it baselines in batches until none is left); running it again prints `unchanged` |

@@ -10845,7 +10845,7 @@
   "catering.refunds.notice.reason.unauthorized": "esa persona ya no puede recibir avisos de reembolso",
   "catering.refunds.notice.reason.currency": "el reembolso no está en dólares estadounidenses, así que no lo enviamos por correo",
   "catering.refunds.notice.reason.duplicate": "ese mismo buzón ya recibe este aviso",
-  "catering.refunds.notice.reason.failure_notified": "avisamos al equipo de que este reembolso falló, así que no le escribimos al cliente sobre él",
+  "catering.refunds.notice.reason.failure_notified": "empezamos a enviar al equipo un aviso de que falló el reembolso, así que no le escribimos al cliente sobre él",
   "admin.cateringRefunds.notices.heading": "Avisos (correo de reembolso)",
   "admin.cateringRefunds.notices.unavailable": "No se pudo cargar el inventario de correos de reembolso.",
   "admin.cateringRefunds.notices.on": "El correo de reembolso está ACTIVO (desde {when}).",

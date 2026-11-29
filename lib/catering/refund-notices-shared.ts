@@ -44,7 +44,7 @@ export const REFUND_NOTICE_REASONS = {
   suppressed: ["email_off", "allowlist_closed", "not_allowlisted", "portal_allowlist", "staff_email_off", "no_payer", "payer_mismatch",
     "shop_mismatch", "no_live_revision", "no_address", "customer_inactive", "recipient_changed", "refund_changed", "payment_ineligible",
     "recipient_unauthorized", "currency_unsupported"],
-  /** [GG5] `failure_notified`: staff were told the refund failed, so a later recovery never emails the customer. */
+  /** [GG5] Starting a staff failure notice keeps later recovery staff-only, including after a send refusal. */
   withheld: ["refund_failed", "refund_canceled", "failure_notified"],
   /** [FX-2] a staff row whose address another delivery of the SAME occurrence already froze; [GG4] a reversal notice
    *  whose refund was back to `succeeded` when it went obsolete (otherwise no reason). */
