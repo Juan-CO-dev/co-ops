@@ -1177,6 +1177,378 @@ group("address_change_between_begin_and_decide / _decide_and_begin_io / principa
   await endRaw(db, b.claim_id);
 });
 
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// H2 the pre-send check, every attempt
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+group("begin_io_requires_a_fresh_complete_read_of_the_current_pi", async (db) => {
+  const s = await scene2(db);
+  const cases = [
+    ["another read's token", async (p, r, row) => { const a = await read(db, p, { refunds: [r] }); await read(db, p, { refunds: [r] }); return a.read_token; }, "deferred"],
+    ["a read begun before send_not_before", async (p, r, row) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_refund_notices set send_not_before = clock_timestamp() + interval '1 minute' where id = $1", [row.notice_id]); return a.read_token; }, "deferred"],
+    ["a read older than 5 minutes", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_refund_payment_state set last_complete_read_started_at = last_complete_read_started_at - interval '6 minutes' where payment_id = $1", [p.id]); return a.read_token; }, "deferred"],
+    ["a newer read in flight", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await rpc(db, "catering_refund_read_begin", [p.id]); return a.read_token; }, "deferred"],
+    ["the refund not retrieved by that read", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_refund_observed set read_started_at = read_started_at - interval '1 second' where refund_id = $1", [r.id]); return a.read_token; }, "deferred"],
+    ["status pending at the read", async (p, r) => { r.status = "pending"; return (await read(db, p, { refunds: [r] })).read_token; }, "held"],
+    ["status failed at the read", async (p, r) => { r.status = "failed"; return (await read(db, p, { refunds: [r] })).read_token; }, "withheld"],
+    ["status canceled at the read", async (p, r) => { r.status = "canceled"; return (await read(db, p, { refunds: [r] })).read_token; }, "withheld"],
+    ["status requires_action at the read", async (p, r) => { r.status = "requires_action"; return (await read(db, p, { refunds: [r] })).read_token; }, "held"],
+    ["the amount changed", async (p, r) => { r.amount = r.amount + 1; return (await read(db, p, { refunds: [r] })).read_token; }, "suppressed"],
+    ["the payment no longer eligible", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_payments set status = 'void' where id = $1", [p.id]); return a.read_token; }, "suppressed"],
+    ["observation paused", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_refund_observation set last_claim_at = clock_timestamp() - interval '2 hours'"); return a.read_token; }, "deferred"],
+    ["dirty (main's ledger moved after the read)", async (p, r) => { const a = await read(db, p, { refunds: [r] }); const { ledger } = await import("./sql-harness-0359-kit.mjs"); await ledger(db, { pi: p.pi }); return a.read_token; }, "deferred"],
+    ["the PaymentIntent changed after F6", async (p, r) => { const a = await read(db, p, { refunds: [r] }); await fx(db, "update public.catering_payments set provider_ref = 'pi_changed_x1' where id = $1", [p.id]); return a.read_token; }, "deferred"],
+  ];
+  for (const [what, prep, want] of cases) {
+    await keepAlive(db);
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = refund(p, 300);
+    await seen(db, s, [r], p); await step(db, s); await later(db, "32 minutes");
+    const b = await beginRaw(db);
+    const row = rowOf(b, (x) => x.refund_id === r.id && x.kind === "customer_receipt");
+    if (!row) { check(false, `${what}: the receipt was not leased (${js(b.reason ?? b.counts)})`); continue; }
+    const token = await prep(p, r, row);
+    const io = await beginIo(db, b, row, { token });
+    eq(io.result, want, `${what}: ${want}, no call`);
+    await endRaw(db, b.claim_id);
+  }
+});
+
+group("retry_rechecks_everything / retry_withheld_after_reversal", async (db) => {
+  const s = await scene2(db);
+  const cases = [
+    ["the refund canceled", async (p, r) => { r.status = "canceled"; }, "withdrawn_after_attempt"],
+    ["the payer changed (another customer on the quote and the payment)", async (p, r, q) => { const c = await s.w.customer({ email: "other@example.test" }); await db.query("update public.catering_quotes set customer_id = $2 where id = $1", [q, c]); await db.query("update public.catering_payments set customer_id = $2 where id = $1", [p.id, c]); }, "withdrawn_after_attempt"],
+    ["a new live revision with another customer", async (p, r, q) => { const c = await s.w.customer(); await fx(db, "update public.catering_quotes set superseded_at = now() where id = $1", [q]); await s.w.quote({ root: q, customer: c }); }, "withdrawn_after_attempt"],
+    ["a new payer sharing the old mailbox", async (p, r, q) => { const email = (await one(db, "select email from public.catering_customers where id = $1", [s.cust])).email; const c = await s.w.customer({ email }); await db.query("update public.catering_quotes set customer_id = $2 where id = $1", [q, c]); await db.query("update public.catering_payments set customer_id = $2 where id = $1", [p.id, c]); }, "withdrawn_after_attempt"],
+    ["EMAIL_FROM changed", null, "provider_context_changed", { from: "Other <other@example.test>" }],
+    ["the reply-to changed", null, "provider_context_changed", { replyTo: "refund@example.test" }],
+    ["the Resend key changed", null, "provider_context_changed", { providerFpOverride: providerFp("re_other") }],
+  ];
+  for (const [what, mutate, reason, opts = {}] of cases) {
+    await keepAlive(db);
+    const q = await s.w.quote({ customer: s.cust, pipeline: s.lead });
+    const p = await s.w.pay(q, "full", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+    const r = refund(p, 300);
+    await seen(db, s, [r], p); await step(db, s); await later(db, "32 minutes");
+    const prov = fakeProvider({ answer: ({ n }) => (n === 1 ? "server" : "accept") });
+    await step(db, s, { provider: prov }); // ambiguous first answer: possibly_sent
+    if (mutate) await mutate(p, r, q);
+    await later(db, "1 minute");
+    await step(db, s, { provider: prov, ...opts });
+    const d = await receipt(db, r.id);
+    eq([d.state, d.reason, prov.calls.filter((c) => c.key === `catering-refund-notice:${d.id}`).length], ["delivery_unknown", reason, 1], `${what}: the retry makes no call (only the first one was made), delivery_unknown/${reason} [A-1] [A-13]`);
+  }
+  // SEPARATELY [O2-3]: the mode to preview, or notices OFF -> no call, NO write, the row stays possibly_sent; S8 ends it
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await keepAlive(db);
+  await seen(db, s, [r], p); await step(db, s); await later(db, "32 minutes");
+  await step(db, s, { provider: fakeProvider({ answer: "server" }) });
+  await setMode(db, "preview"); await later(db, "1 minute");
+  const prov = fakeProvider();
+  await step(db, s, { provider: prov });
+  const rk = `catering-refund-notice:${(await receipt(db, r.id)).id}`;
+  eq([(await receipt(db, r.id)).state, prov.calls.filter((c) => c.key === rk).length], ["possibly_sent", 0], "the mode turned preview: the retry makes no call and writes nothing (still possibly_sent)");
+  await fx(db, "update public.catering_refund_notices set io_cutoff_at = clock_timestamp() where kind = 'customer_receipt' and refund_id = $1", [r.id]);
+  const b = await beginRaw(db); await endRaw(db, b.claim_id);
+  eq([(await receipt(db, r.id)).state, (await receipt(db, r.id)).reason], ["delivery_unknown", "cutoff_reached"], "…and S8 ends it at its cutoff");
+  await setMode(db, "live");
+  // O-1: an ambiguous first answer, a sweep read records failed, the retry makes no call
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await keepAlive(db);
+  await seen(db, s, [r2], p2); await step(db, s); await later(db, "32 minutes");
+  const prov2 = fakeProvider({ answer: ({ n }) => (n === 1 ? "server" : "accept") });
+  await step(db, s, { provider: prov2 });
+  r2.status = "failed"; await mirror(db, s, p2, [r2]); await later(db, "1 minute");
+  await step(db, s, { provider: prov2 });
+  const k2 = `catering-refund-notice:${(await receipt(db, r2.id)).id}`;
+  eq([(await receipt(db, r2.id)).state, (await receipt(db, r2.id)).reason, prov2.calls.filter((c) => c.key === k2).length], ["delivery_unknown", "withdrawn_after_attempt", 1], "retry_withheld_after_reversal: no second call after the sweep saw failed [O-1]");
+});
+
+group("presend_read_binding_another_request / busy_payment_is_not_read_but_is_decided", async (db) => {
+  const s = await scene2(db);
+  await later(db, "2 hours");
+  // B2's pre-send read binds another pending request's unique candidate (F6, Y2): its unconfirmed notice not yet
+  // attempted -> obsolete; the bound refund routes as bound
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  await read(db, p, { refunds: [] });
+  const q = await request(db, s, p, { armedAgo: "20 minutes" });
+  const own = refund(p, 300);
+  await seen(db, s, [own], p);
+  await step(db, s, { env: { CATERING_REFUND_EMAIL_ALLOWLIST: "*" } }); // staff switch off: the unconfirmed notice stays undecided? (decided suppressed)
+  const unconf = (await deliveries(db, "kind = 'staff_unconfirmed' and request_id = $1", [q]));
+  check(unconf.length >= 1, "fixture: an unconfirmed notice exists for the armed request");
+  await later(db, "32 minutes");
+  const cand = refund(p, 700, { request: q });
+  s.stripe.set(p.id, [own, cand]);
+  const t = await step(db, s);
+  eq((await one(db, "select status, stripe_refund_id from public.catering_refund_requests where id = $1", [q])), { status: "submitted", stripe_refund_id: cand.id }, "the pre-send read (F6) bound the other request's unique candidate, as a press would");
+  eq((await rows(db, "select kind from public.catering_refund_claims($1) where refund_id = $2", [p.id, cand.id]))[0].kind, "bound", "…the candidate routes as bound");
+  void t;
+  // busy: a reserved UNARMED request on the payment: the read work is skipped, not counted; a new row is still decided
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await seen(db, s, [r2], p2); await step(db, s); await later(db, "32 minutes");
+  await request(db, s, p2, { armed: false });
+  const r3 = refund(p2, 200);
+  s.stripe.set(p2.id, [r2, r3]);
+  await mirror(db, s, p2, [r2, r3]); await observe(db);
+  const t2 = await step(db, s);
+  check(!t2.begin.rows.some((x) => x.refund_id === r2.id && x.kind === "customer_receipt"), "a reserve waiting for its arm: the receipt's pre-send read is NOT made (busy)");
+  eq([(await receipt(db, r2.id)).state, (await receipt(db, r2.id)).evaluations], ["scheduled", 0], "…not evaluated, not counted");
+  eq((await receipt(db, r3.id)).state, "scheduled", "…while the payment's NEW receipt was decided in the same pass [O-14] [O2-12]");
+});
+
+group("begin_io_waits_for_f6_and_sees_its_result / notices_off_is_a_fence_for_begin_io", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s); await later(db, "32 minutes");
+  const b = await beginRaw(db);
+  const row = rowOf(b, (x) => x.kind === "customer_receipt");
+  const rd = await read(db, s.p, { refunds: [r] });
+  // F6 committed a change (canceled) after the token's read: begin_io, serialized after it, sees it
+  r.status = "canceled";
+  const rd2 = await read(db, s.p, { refunds: [r] });
+  eq((await beginIo(db, b, row, { token: rd.read_token })).result, "deferred", "F6's newer complete read committed first: the older token is no longer current (deferred)");
+  eq((await beginIo(db, b, row, { token: rd2.read_token })).result, "withheld", "…with the current token begin_io sees F6's result: canceled -> withheld");
+  await endRaw(db, b.claim_id);
+  // the fence: OFF commits, then begin_io writes nothing
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await keepAlive(db);
+  await seen(db, s, [r2], p2); await step(db, s); await later(db, "32 minutes");
+  const b2 = await beginRaw(db);
+  const row2 = rowOf(b2, (x) => x.refund_id === r2.id && x.kind === "customer_receipt");
+  const rd3 = await read(db, p2, { refunds: [r2] });
+  await noticesSet(db, false);
+  eq((await beginIo(db, b2, row2, { token: rd3.read_token })).result, "notices_off", "OFF committed: begin_io answers notices_off");
+  eq((await receipt(db, r2.id)).state, "scheduled", "…and writes nothing (no new send starts once the OFF row commits) [Y1] [AA1]");
+});
+
+group("holds_predicate_every_kind / hold_is_30_minutes_from_first_success_sight / each_staff_kind_fires_once", async (db) => {
+  const s = await scene2(db);
+  await later(db, "2 hours");
+  const holds = async (id) => (await one(db, "select public.catering_refund_notice_holds($1) h", [id])).h;
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p);
+  await read(db, p, { refunds: [] });
+  const q = await request(db, s, p, { armedAgo: "30 minutes" });
+  let b = await beginRaw(db); await endRaw(db, b.claim_id);
+  const uo = (await occurrences(db, "kind = 'staff_unconfirmed' and request_id = $1", [q]))[0];
+  eq(await holds(uo.id), true, "unconfirmed holds while pending, armed, unbound");
+  const rr = refund(p, 700, { request: q });
+  await seen(db, s, [rr], p); // F6 binds it (the unique candidate)
+  eq(await holds(uo.id), false, "…not once bound");
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await seen(db, s, [r2], p2);
+  const dash = (await occurrences(db, "kind = 'staff_dashboard_refund' and refund_id = $1", [r2.id]))[0];
+  eq(await holds(dash.id), true, "Dashboard holds while the claim is not bound");
+  // reversal holds while its observed status is current; tell holds while not failed / canceled
+  r2.status = "failed"; await mirror(db, s, p2, [r2]); await observe(db);
+  const rev = (await occurrences(db, "kind = 'staff_reversal' and refund_id = $1", [r2.id]))[0];
+  eq(await holds(rev.id), true, "reversal holds while the mirror still says failed");
+  r2.status = "succeeded"; await mirror(db, s, p2, [r2]);
+  eq(await holds(rev.id), false, "…not once the status moved");
+  // the 30-minute hold: not sent at 30:59, sent at 31:00 after the first success sight
+  const p3 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p3.id, p3);
+  const r3 = refund(p3, 300);
+  await seen(db, s, [r3], p3); await step(db, s);
+  await later(db, "30 minutes 59 seconds");
+  await step(db, s);
+  eq((await receipt(db, r3.id)).state, "scheduled", "30:59 after the first success sight: not yet due");
+  await later(db, "1 second");
+  await step(db, s);
+  eq((await receipt(db, r3.id)).state, "accepted", "31:00 (30 min + 60 s): sent");
+  // each staff kind fires once
+  const before = await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind like 'staff_%'");
+  for (let i = 0; i < 3; i++) { await later(db, "15 minutes"); await step(db, s); await observe(db); }
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind like 'staff_%'"), before, "three more passes and observes: no staff occurrence twice");
+  eq(await count(db, "select count(*) as n from (select kind, occurrence_key from public.catering_refund_notice_occurrences group by 1, 2 having count(*) > 1) x"), 0, "UNIQUE (kind, occurrence_key) holds");
+});
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// H2 answers, timeout, the reserved path, BB7, BB5
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+group("idempotency_key_and_envelope_are_write_once / tell_customer_follows_exactly_the_yes_rows_of_2_3b", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s); await later(db, "32 minutes");
+  await step(db, s, { provider: fakeProvider({ answer: "server" }) });
+  const d = await receipt(db, r.id);
+  await db.exec("begin");
+  await db.query("select set_config('co_ops.refund_notice_step', 'B5', true)");
+  await refuses(() => db.query("update public.catering_refund_notices set idempotency_key = 'other' where id = $1", [d.id]), "refund_notice_immutable", "the frozen key rewritten");
+  await db.exec("rollback");
+  await db.exec("begin");
+  await db.query("select set_config('co_ops.refund_notice_step', 'B5', true)");
+  await refuses(() => db.query("update public.catering_refund_notices set envelope = '{}'::jsonb where id = $1", [d.id]), "refund_notice_immutable", "the frozen envelope rewritten");
+  await db.exec("rollback");
+  const yes = await rows(db, `select st, rs, public.catering_refund_notice_tells(st, rs) t from (values
+     ('accepted', null), ('suppressed', 'email_off'), ('suppressed', 'allowlist_closed'), ('suppressed', 'not_allowlisted'), ('suppressed', 'portal_allowlist'),
+     ('suppressed', 'no_payer'), ('suppressed', 'payer_mismatch'), ('suppressed', 'shop_mismatch'), ('suppressed', 'no_live_revision'), ('suppressed', 'no_address'),
+     ('suppressed', 'customer_inactive'), ('suppressed', 'recipient_changed'), ('suppressed', 'refund_changed'), ('suppressed', 'payment_ineligible'),
+     ('withheld', 'refund_failed'), ('withheld', 'refund_canceled'), ('timeout', 'evaluation_timeout'), ('timeout', 'held_too_long'), ('too_late', null),
+     ('send_failed', null), ('delivery_unknown', 'cutoff_reached'), ('delivery_unknown', 'key_conflict')) v(st, rs)`);
+  eq(yes.filter((x) => x.t).map((x) => `${x.st}/${x.rs ?? "-"}`), ["suppressed/no_payer", "suppressed/payer_mismatch", "suppressed/shop_mismatch", "suppressed/no_live_revision",
+    "suppressed/no_address", "suppressed/customer_inactive", "suppressed/recipient_changed", "suppressed/refund_changed", "suppressed/payment_ineligible",
+    "timeout/evaluation_timeout", "timeout/held_too_long", "too_late/-", "send_failed/-", "delivery_unknown/cutoff_reached", "delivery_unknown/key_conflict"],
+    "the tell follows EXACTLY the YES rows of the closed table 2.3b [B2-21]");
+});
+
+group("timeout_needs_six_distinct_claims_and_24_hours", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s); await later(db, "32 minutes");
+  // five failed reads in five DISTINCT claims, then the sixth at 24 h
+  for (let i = 0; i < 6; i++) {
+    const t = await step(db, s, { readOptions: () => ({ result: "list_failed" }) });
+    const d = await receipt(db, r.id);
+    if (i < 5) check(d.state === "deferred" && d.evaluations === i + 1, `claim ${i + 1}: deferred, ${i + 1} evaluation(s)`);
+    else eq([d.state, d.reason, d.evaluations], ["timeout", "evaluation_timeout", 6], "the sixth distinct claim after 24 h: timeout/evaluation_timeout");
+    void t;
+    await later(db, i === 4 ? "24 hours" : "15 minutes");
+  }
+  // the same claim twice is ONE evaluation
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await seen(db, s, [r2], p2); await step(db, s); await later(db, "32 minutes");
+  const b = await beginRaw(db);
+  const row = rowOf(b, (x) => x.refund_id === r2.id && x.kind === "customer_receipt");
+  await rpc(db, "catering_refund_notice_decide", [row.notice_id, b.claim_id, null, null, "read_incomplete"]);
+  await rpc(db, "catering_refund_notice_decide", [row.notice_id, b.claim_id, null, null, "read_incomplete"]);
+  eq((await receipt(db, r2.id)).evaluations, 1, "two failures in ONE claim: one evaluation");
+  await endRaw(db, b.claim_id);
+});
+
+group("customer_reversal_never_produced_while_false / reserved_reversal_path_when_enabled", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s); await later(db, "32 minutes"); await step(db, s);
+  eq((await receipt(db, r.id)).state, "accepted", "fixture: an accepted receipt");
+  r.status = "failed"; await mirror(db, s, s.p, [r]); await observe(db);
+  await step(db, s); await step(db, s);
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'customer_reversal'"), 0, "with the shipped constant (false): no customer_reversal, ever [Y9]");
+  // a disposable database: re-create the constant as true and walk the whole path through the ordinary entry points
+  const d2 = await fresh();
+  const s2 = await scene2(d2);
+  await d2.exec("create or replace function public.catering_refund_notice_reversal_mail() returns boolean language sql immutable set search_path = pg_catalog, public as $$ select true $$");
+  eq((await one(d2, "select public.catering_refund_notices_installed() i")).i, true, "the ONE re-emit keeps installed() true");
+  const r2 = refund(s2.p, 300);
+  await seen(d2, s2, [r2]); await pass(d2, { env: ENV_OPEN, stripe: s2.stripe, payments: s2.payments });
+  await elapse2(d2, "32 minutes"); await keepAlive(d2);
+  await pass(d2, { env: ENV_OPEN, stripe: s2.stripe, payments: s2.payments });
+  r2.status = "canceled"; await mirror(d2, s2, s2.p, [r2]); await rpc(d2, "catering_refund_notice_observe", [500]);
+  const prov = fakeProvider();
+  await pass(d2, { env: ENV_OPEN, stripe: s2.stripe, payments: s2.payments, provider: prov }); // derives + decides (no hold)
+  await pass(d2, { env: ENV_OPEN, stripe: s2.stripe, payments: s2.payments, provider: prov }); // sends
+  const cr = (await deliveries(d2, "kind = 'customer_reversal'"))[0];
+  eq([cr?.state, cr?.recipient_key], ["accepted", "customer"], "enabled: after an ACCEPTED receipt and a cancellation, ONE customer_reversal to the payer, sent through decide -> begin_io (status inverted) -> settle");
+  check(cr && String(cr.send_not_before) === String(cr.recipient_decided_at), "…no hold (send_not_before = the decision instant) [O3-4]");
+});
+
+group("bb7_observe_newest_first_and_overflow_counted", async (db) => {
+  const s = await scene2(db, { on: false });
+  // a backlog older than the limit, mirrored before ON (baseline), then newer refunds while ON
+  const backlog = [];
+  for (let i = 0; i < 6; i++) { const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p.id, p); backlog.push(p); await mirror(db, s, p, [refund(p, 100)]); }
+  await fx(db, "update public.catering_refund_observed set first_seen_at = first_seen_at - interval '3 days'");
+  // ON without a baseline of them (simulate overflow at turn-on): drop their baseline sightings
+  await noticesSet(db, true);
+  await db.exec("alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd; delete from public.catering_refund_notice_occurrences; alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd");
+  await later(db, "2 seconds");
+  const fresh1 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(fresh1.id, fresh1);
+  const fr = refund(fresh1, 100, { status: "failed" });
+  await mirror(db, s, fresh1, [fr]);
+  const o = await observe(db, 3);
+  eq([o.sighted, o.overflow], [3, 4], "observe(3) over 7 unsighted: 3 sighted, the overflow (4) counted [BB7] [A3-10]");
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_reversal' and refund_id = $1", [fr.id]), 1,
+    "the refund mirrored in THIS pass is sighted first (newest first): its failure noticed in the same pass despite the backlog");
+});
+
+group("bb7_reversal_during_off_after_accepted_receipt (O3-5)", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s); await later(db, "32 minutes"); await step(db, s);
+  eq((await receipt(db, r.id)).state, "accepted", "fixture: accepted");
+  await noticesSet(db, false);
+  r.status = "failed"; await mirror(db, s, s.p, [r]);
+  await later(db, "1 hour");
+  await noticesSet(db, true);
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences where kind = 'staff_reversal' and refund_id = $1", [r.id]), 0, "the turn-on does NOT baseline the change (the receipt was attempted)");
+  await observe(db);
+  eq(await kinds(db, "kind = 'staff_reversal' and refund_id = $1", [r.id]), ["staff_reversal:live"], "…the first live pass after ON raises the staff notice [O3-5] [BB7]");
+  // a refund with NO attempted receipt that changed while OFF: baselined at ON
+  const p2 = await s.w.pay(s.q, "balance", 9000, { customer: null }); s.payments.set(p2.id, p2);
+  const r2 = refund(p2, 300);
+  await seen(db, s, [r2], p2);
+  await noticesSet(db, false);
+  r2.status = "failed"; await mirror(db, s, p2, [r2]);
+  await noticesSet(db, true);
+  await observe(db);
+  eq(await kinds(db, "kind = 'staff_reversal' and refund_id = $1", [r2.id]), ["staff_reversal:baseline"], "…no customer was told: the change made while OFF is baseline at ON");
+});
+
+group("bb5_cleanup_procedure_is_executable", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  await seen(db, s, [r]); await step(db, s);
+  const n0 = await count(db, "select count(*) as n from public.catering_refund_notices");
+  check(n0 > 0, "fixture: B2 rows exist for the payment");
+  await refuses(() => db.query("delete from public.catering_payments where id = $1", [s.p.id]), "violates foreign key", "a payment B2 holds a row for cannot be deleted (NO ACTION)");
+  // THE procedure (2.8, BB5): control row first, guards off, deliveries then occurrences, guards on, installed() true
+  await db.exec(`begin;
+    select 1 from public.catering_refund_notice_control where id for update;
+    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
+    delete from public.catering_refund_notices where payment_id = '${s.p.id}';
+    delete from public.catering_refund_notice_occurrences where payment_id = '${s.p.id}';
+    alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd;
+    do $$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $$;
+    commit;`);
+  eq(await count(db, "select count(*) as n from public.catering_refund_notices"), 0, "the cleanup deleted the fixture's B2 rows");
+  eq((await one(db, "select public.catering_refund_notices_installed() i")).i, true, "…and installed() is true after it");
+  // a cleanup that forgets to re-enable a guard rolls back
+  await seen(db, s, [r, refund(s.p, 100)]);
+  const n1 = await count(db, "select count(*) as n from public.catering_refund_notice_occurrences");
+  await refuses(() => db.exec(`begin;
+    select 1 from public.catering_refund_notice_control where id for update;
+    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
+    delete from public.catering_refund_notice_occurrences where kind = 'refund_sighting';
+    do $$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $$;
+    commit;`), "cleanup: installed() false", "a cleanup that leaves a guard disabled");
+  await db.exec("rollback").catch(() => {});
+  eq(await count(db, "select count(*) as n from public.catering_refund_notice_occurrences"), n1, "…rolls back: nothing deleted");
+});
+
+group("no_row_is_stuck (property: seeded random interleavings)", async (db) => {
+  const s = await scene2(db);
+  let seed = 0x5eed;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const live = [];
+  const statuses = ["succeeded", "pending", "requires_action", "failed", "canceled", null];
+  const answers = ["accept", "server", "refuse", "hang", "conflict"];
+  for (let step_ = 0; step_ < 60; step_++) {
+    const a = rnd(9);
+    if (a === 0 || live.length === 0) {
+      const p = await s.w.pay(s.q, "balance", 9000, { customer: rnd(4) === 0 ? null : s.cust }); s.payments.set(p.id, p);
+      const r = refund(p, 100 + rnd(50), { status: statuses[rnd(statuses.length)] });
+      live.push([p, r]); await mirror(db, s, p, [r]); if (rnd(2)) await observe(db);
+    } else if (a === 1) {
+      const [p, r] = live[rnd(live.length)]; r.status = statuses[rnd(statuses.length)]; await mirror(db, s, p, [r]);
+    } else if (a === 2) { await setMode(db, rnd(3) ? "live" : "preview"); }
+    else if (a === 3) { await noticesSet(db, rnd(3) !== 0); }
+    else if (a === 4) { await later(db, ["5 minutes", "40 minutes", "3 hours", "26 hours"][rnd(4)]); }
+    else { await step(db, s, { provider: fakeProvider({ answer: answers[rnd(answers.length)] }), readOptions: () => (rnd(5) === 0 ? { result: "list_failed" } : {}) }); }
+  }
+  // then enough time and passes, notices ON, everything answering: every row must be terminal
+  await noticesSet(db, true); await setMode(db, "live");
+  for (let i = 0; i < 12; i++) { await later(db, "5 days"); await step(db, s); }
+  const open_ = await rows(db, "select kind, state from public.catering_refund_notices where state in ('new', 'held', 'scheduled', 'deferred', 'possibly_sent')");
+  eq(open_, [], "after enough passes every delivery row is terminal (nothing is stuck) [Y5] [B2-20]");
+});
+
 // @@GROUPS-END@@
 
 // ── the dispatch ────────────────────────────────────────────────────────────────────────────────────────────

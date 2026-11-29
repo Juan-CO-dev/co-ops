@@ -160,7 +160,7 @@ export async function pass(db, ctx = {}) {
     const envelope = retry && !ctx.rerenderRetry ? row.envelope : envelopeFor(row, { from: ctx.from, replyTo: ctx.replyTo });
     const to = retry ? row.sent_to : row.address;
     const io = await rpc(db, "catering_refund_notice_begin_io", [row.notice_id, b.claim_id, token, outcome, to,
-      JSON.stringify(envelope), envelope?.from ?? null, envelope?.reply_to ?? null, ctx.providerFpOverride ?? pfp,
+      JSON.stringify(envelope), ctx.from ?? envelope?.from ?? null, ctx.replyTo !== undefined ? ctx.replyTo : (envelope?.reply_to ?? null), ctx.providerFpOverride ?? pfp,
       ctx.sentenceKey?.(row) ?? row.sentence_key ?? null]);
     log.steps.push(["begin_io", io]);
     if (io.result !== "go") continue;
