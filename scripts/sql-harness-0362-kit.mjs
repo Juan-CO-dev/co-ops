@@ -31,10 +31,16 @@ const B2_TIMES = {
 /** Make `interval` pass for B1's AND B2's stored instants. */
 export async function elapse2(db, interval) {
   await elapse(db, interval);
+  // The old-file comparison uses the same harness before this column existed.
+  const { has_offer_stamp } = await one(db, `select exists (
+    select from information_schema.columns where table_schema = 'public'
+      and table_name = 'catering_refund_notices' and column_name = 'first_offered_at'
+  ) as has_offer_stamp`);
   await db.exec("set session_replication_role = replica");
   try {
     for (const [table, cols] of Object.entries(B2_TIMES)) {
-      await db.query(`update public.${table} set ${cols.map((c) => `${c} = ${c} - $1::interval`).join(", ")}`, [interval]);
+      const times = table === "catering_refund_notices" && has_offer_stamp ? [...cols, "first_offered_at"] : cols;
+      await db.query(`update public.${table} set ${times.map((c) => `${c} = ${c} - $1::interval`).join(", ")}`, [interval]);
     }
   } finally {
     await db.exec("set session_replication_role = origin");

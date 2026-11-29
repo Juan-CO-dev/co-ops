@@ -189,6 +189,47 @@ group("b2_installed_false_on_each_drift", async (db) => {
   }
 });
 
+group("kk3_obligation_catalog_drift", async (db) => {
+  const index = await one(db, `select pg_get_indexdef(i.indexrelid) as definition,
+      pg_get_expr(i.indpred, i.indrelid) as predicate from pg_index i
+      where i.indexrelid = to_regclass('public.catering_refund_notice_occurrences_recovery')`);
+  check(index?.definition.includes("(refund_id, observed_seq)") && index.predicate.includes("'recovery_owed'")
+    && index.predicate.includes("'staff_reversal'"), "KK3: partial index covers recovery horizons and staff reversals");
+  const notice = "public.catering_refund_notices";
+  const occ = "public.catering_refund_notice_occurrences";
+  const drifts = [
+    ["delivery_owed", `alter table ${notice} drop column delivery_owed`],
+    ["first_offered_at", `alter table ${notice} drop column first_offered_at`],
+    ["delivery origin CHECK", `alter table ${notice} drop constraint catering_refund_notices_delivery_owed`],
+    ["recovery occurrence kind", `alter table ${occ} add check (kind <> 'recovery_owed')`],
+  ];
+  for (const [guard, marker] of [
+    ["catering_refund_notice_occurrences_guard_ins", "recovery_owed"],
+    ["catering_refund_notices_guard_ins", "delivery_owed"],
+    ["catering_refund_notices_guard_upd", "first_offered_at"],
+  ]) {
+    const { body } = await one(db, "select pg_get_functiondef($1::regprocedure) as body", [`public.${guard}()`]);
+    check(body.includes(marker), `KK3: ${guard} enforces ${marker} before drift`);
+    drifts.push([guard, `create or replace function public.${guard}() returns trigger language plpgsql
+      set search_path = pg_catalog, public as $$ begin return new; end $$`]);
+  }
+  const { acceptsOwed } = await one(db, `select position('recovery_owed' in pg_get_constraintdef(oid)) > 0 as "acceptsOwed"
+    from pg_constraint where conrelid = '${occ}'::regclass and conname = 'catering_refund_notice_occurrences_kind'`);
+  check(acceptsOwed, "KK3: occurrence kind CHECK admits recovery_owed before drift");
+  for (const [what, ddl] of drifts) {
+    await db.exec("begin");
+    try {
+      await db.exec(ddl);
+      const installed = await one(db, "select public.catering_refund_notices_installed() as ok");
+      eq(installed.ok, false, `KK3: installed() detects drift of ${what}`);
+    } catch (e) {
+      check(false, `KK3: ${what} drift fixture: ${e.code} ${e.message}`);
+    } finally {
+      await db.exec("rollback");
+    }
+  }
+});
+
 group("reversal_mail_reemit_keeps_installed_true", async (db) => {
   await db.exec("create or replace function public.catering_refund_notice_reversal_mail() returns boolean language sql immutable set search_path = pg_catalog, public as $$ select true $$");
   eq((await one(db, "select public.catering_refund_notices_installed() a")).a, true, "re-emitting reversal_mail() as true keeps installed() true (its body is the one switchable point) [O2-15]");
@@ -2166,12 +2207,322 @@ group("gg8_address_only_with_the_decision (GG8)", async (db) => {
 /** The provider calls made FOR one delivery row (its idempotency key). */
 const callsFor = (prov, noticeId) => prov.calls.filter((c) => c.key === `catering-refund-notice:${noticeId}`).length;
 
-group("hh1_begin_io_tell_survives_a_long_off (HH1)", async (db) => {
-  for (const [fn, needle] of [["catering_refund_notice_dated_ends", "greatest(d.created_at, v_on)"],
-                              ["catering_refund_notice_decide", "greatest(d.created_at, c.on_since)"],
-                              ["catering_refund_notice_begin_io", "greatest(d.created_at, c.on_since)"]]) {
-    check(fnBody(fn).includes(needle), `${fn}: the HH1 clock (${needle}) for the recipient_changed tell (S7 / D8 / B7)`);
+const tellFor = (db, refundId) => one(db,
+  "select * from public.catering_refund_notices where kind = 'staff_tell_customer' and refund_id = $1", [refundId]);
+const noticeById = (db, id) => one(db, "select * from public.catering_refund_notices where id = $1", [id]);
+
+/** A GG6 tell actually born inside begin_io, after that pass has already picked its rows. */
+async function addressChangeTell(db, s, { beforeAdmission } = {}) {
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+  s.payments.set(p.id, p);
+  const r = refund(p, 300);
+  await db.query("update public.catering_customers set email = $2 where id = $1", [s.cust, `payer-${r.id}@example.test`]);
+  await seen(db, s, [r], p);
+  await step(db, s);
+  await later(db, "32 minutes");
+  await db.query("update public.catering_customers set email = $2 where id = $1", [s.cust, `moved-${r.id}@example.test`]);
+  const out = await step(db, s, { skipEnd: true, tamper: async (row, at) => {
+    if (row.refund_id === r.id && row.kind === "customer_receipt" && at === "before_begin_io") await beforeAdmission?.();
+  } });
+  const rc = await receipt(db, r.id);
+  eq([rc.state, rc.reason], ["suppressed", "recipient_changed"], "fixture: _begin_io detects the recipient change");
+  const tell = await tellFor(db, r.id);
+  check(Boolean(tell), "fixture: _begin_io records the tell before _end");
+  await endRaw(db, out.begin.claim_id);
+  return tell;
+}
+
+async function ordinaryTellControls(db, s) {
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+  const r = refund(p, 200);
+  await seen(db, s, [r], p);
+  return r.id;
+}
+
+const ordinaryControlStates = (db, refundId) => states(db,
+  "refund_id = $1 and kind in ('customer_receipt', 'staff_dashboard_refund')", [refundId]);
+const ordinaryAged = ["customer_receipt:too_late", "staff_dashboard_refund:too_late"];
+const decideTell = (db, b, row, outcome = "open") => rpc(db, "catering_refund_notice_decide",
+  [row.notice_id, b.claim_id, row.address_fp, row.principal, outcome]);
+
+group("kk1_delayed_first_on_lease (KK1)", async (db) => {
+  const s = await scene2(db);
+  for (const [variant, maintenance] of [["c", false], ["d", true]]) {
+    const tell = await addressChangeTell(db, s);
+    const controlRefund = await ordinaryTellControls(db, s);
+    await noticesSet(db, false);
+    await noticesSet(db, true);
+    await later(db, "73 hours");
+    if (maintenance) {
+      const maint = await beginRaw(db, 50, true);
+      eq([maint.claimed, maint.reason], [false, "maintenance"], "d: ON maintenance did not lease");
+      eq(await ordinaryControlStates(db, controlRefund), ordinaryAged, "d: ON maintenance ended the ordinary controls");
+      eq((await noticeById(db, tell.id)).state, "new", "d: ON maintenance leaves the tell new after 73 hours");
+      eq((await noticeById(db, tell.id)).first_offered_at, null, "d: ON maintenance leaves the tell unstamped");
+    }
+    const provider = fakeProvider();
+    const out = await step(db, s, { provider });
+    const after = await noticeById(db, tell.id);
+    eq([after.state, callsFor(provider, tell.id)], ["accepted", 1], `${variant}: first lease after 73 hours results in exactly one staff call`);
+    check(out.begin.rows.some((row) => row.notice_id === tell.id), `${variant}: tell reached by the first pick`);
+    check(after.first_offered_at != null && after.first_offered_at >= (await control(db)).on_since,
+      `${variant}: picked tell stamped in the current ON period`);
+    eq(await ordinaryControlStates(db, controlRefund), ordinaryAged, `${variant}: ordinary clocks still expire`);
+    await step(db, s, { provider });
+    eq(callsFor(provider, tell.id), 1, `${variant}: replay does not call the provider again`);
   }
+  const excluded = await addressChangeTell(db, s);
+  const older = await ordinaryTellControls(db, s);
+  await fx(db, "update public.catering_refund_notices set created_at = created_at - interval '1 minute' where refund_id = $1", [older]);
+  const b = await beginRaw(db, 1);
+  check(b.rows.length === 1 && b.rows[0].notice_id !== excluded.id, "one older control fills the lease limit");
+  eq((await noticeById(db, excluded.id)).first_offered_at, null, "a due tell outside the pick is unstamped");
+  await endRaw(db, b.claim_id);
+});
+
+group("kk1_first_lease_no_off_73h (KK6 Opus 2)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const controlRefund = await ordinaryTellControls(db, s);
+  await later(db, "73 hours");
+  const provider = fakeProvider();
+  await step(db, s, { provider });
+  eq([(await noticeById(db, tell.id)).state, callsFor(provider, tell.id)], ["accepted", 1],
+    "with notices ON throughout, first offer after 73 hours sends the tell");
+  eq(await ordinaryControlStates(db, controlRefund), ordinaryAged, "ordinary same-age rows expire in the same scan");
+});
+
+group("kk1_offer_write_once_on_release_and_repick (KK6 Opus 3)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const first = await beginRaw(db);
+  check(first.rows.some((row) => row.notice_id === tell.id), "first claim picks the tell");
+  check((await noticeById(db, tell.id)).first_offered_at instanceof Date, "first claim writes the stamp");
+  await later(db, "6 minutes"); // the worker crashed, so both leases expire without _end
+  const beforeRepick = (await noticeById(db, tell.id)).first_offered_at;
+  const provider = fakeProvider();
+  const next = await step(db, s, { provider });
+  check(next.begin.claim_id !== first.claim_id && next.begin.rows.some((row) => row.notice_id === tell.id), "expired lease re-picked in a new claim");
+  const after = await noticeById(db, tell.id);
+  eq([after.first_offered_at, after.state, callsFor(provider, tell.id)], [beforeRepick, "accepted", 1],
+    "re-pick keeps the first stamp in the same fixture time frame and sends once");
+});
+
+group("kk5_deferred_same_period_outage (KK6 Opus 4)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const b = await beginRaw(db);
+  eq((await decideTell(db, b, rowOf(b, (row) => row.notice_id === tell.id), "deferred")).state, "deferred",
+    "first lease is followed by a real D2 deferral");
+  await endRaw(db, b.claim_id);
+  await later(db, "73 hours");
+  const before = await noticeById(db, tell.id);
+  check(before.first_offered_at != null && before.first_offered_at >= (await control(db)).on_since, "stamp belongs to the current ON period");
+  const notSent = Number((await inventory(db)).staff_not_sent);
+  const next = await beginRaw(db);
+  eq((await noticeById(db, tell.id)).state, "too_late", "S7 ends the tell after 73 hours without a pass");
+  check(!next.rows.some((row) => row.notice_id === tell.id), "S7 ended the row before the pick");
+  eq(Number((await inventory(db)).staff_not_sent), notSent + 1, "staff notices not sent includes the ended tell");
+  await endRaw(db, next.claim_id);
+});
+
+group("kk1_old_period_stamp_survives_off (KK6 Opus 5)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const b = await beginRaw(db);
+  eq((await decideTell(db, b, rowOf(b, (row) => row.notice_id === tell.id), "deferred")).state, "deferred", "real D2 deferral");
+  await endRaw(db, b.claim_id);
+  await noticesSet(db, false);
+  await later(db, "73 hours");
+  await noticesSet(db, true);
+  await later(db, "73 hours");
+  const stamp = (await noticeById(db, tell.id)).first_offered_at;
+  check(stamp != null && stamp < (await control(db)).on_since, "stamp predates the current ON period");
+  const provider = fakeProvider();
+  await step(db, s, { provider });
+  const after = await noticeById(db, tell.id);
+  eq([after.state, after.first_offered_at, callsFor(provider, tell.id)], ["accepted", stamp, 1],
+    "first new-period leasing pass sends once and retains the old stamp");
+
+  const current = await addressChangeTell(db, s);
+  const currentPick = await beginRaw(db);
+  await endRaw(db, currentPick.claim_id);
+  // Set the clock against the database clock close to the threshold, with a one-second cushion
+  // for wall-clock execution of _begin's maintenance work. The SQL pin checks the inclusive operator.
+  await fx(db, "update public.catering_refund_notice_control set on_since = clock_timestamp() - interval '73 hours'");
+  await fx(db, "update public.catering_refund_notices set first_offered_at = clock_timestamp() - interval '72 hours' + interval '1 second' where id = $1", [current.id]);
+  await beginRaw(db, 50, true);
+  eq((await noticeById(db, current.id)).state, "new", "S7 retains a current-period tell immediately before the boundary");
+  await fx(db, "update public.catering_refund_notices set first_offered_at = clock_timestamp() - interval '72 hours' where id = $1", [current.id]);
+  await beginRaw(db, 50, true);
+  eq((await noticeById(db, current.id)).state, "too_late", "S7 ends a current-period tell when 72 hours have passed");
+});
+
+group("kk8_owed_tell_d8_and_b7_periods (KK8 Fable 2)", async (db) => {
+  const s = await scene2(db);
+  for (const [edge, stage, action] of [["D8", "before_decide", "decide"], ["B7", "before_begin_io", "begin_io"]]) {
+    for (const oldPeriod of [false, true]) {
+      const label = `${edge} ${oldPeriod ? "old" : "current"} period`;
+      const tell = await addressChangeTell(db, s);
+      const first = await beginRaw(db);
+      await endRaw(db, first.claim_id);
+      await later(db, "71 hours 59 minutes");
+      if (oldPeriod) {
+        await noticesSet(db, false);
+        await noticesSet(db, true);
+      }
+      const provider = fakeProvider();
+      const out = await step(db, s, { provider, tamper: async (row, at) => {
+        if (row.notice_id === tell.id && at === stage) {
+          // S7 and the pick already ran. Cross 72 h within the new 330-second lease.
+          await later(db, "2 minutes");
+        }
+      } });
+      const trace = out.rows.find((row) => row.id === tell.id)?.steps;
+      const after = await noticeById(db, tell.id);
+      check(after.first_offered_at != null && (after.first_offered_at < (await control(db)).on_since) === oldPeriod,
+        `${label}: pick had the intended ON-period stamp`);
+      const answer = trace?.find(([name]) => name === action)?.[1];
+      check(Boolean(answer), `${label}: reached the ${action} RPC after pick`);
+      if (oldPeriod) {
+        eq([after.state, callsFor(provider, tell.id)], ["accepted", 1], `${label}: sends once despite the stamp's age`);
+      } else {
+        eq([answer?.state ?? answer?.result, after.state, callsFor(provider, tell.id)], ["too_late", "too_late", 0],
+          `${label}: ends after the boundary without a provider call`);
+      }
+    }
+  }
+});
+
+group("kk9_maintenance_without_leasing (KK9 Fable 3)", async (db) => {
+  const s = await scene2(db);
+  const stamped = await addressChangeTell(db, s);
+  const first = await beginRaw(db);
+  await endRaw(db, first.claim_id);
+  await later(db, "72 hours");
+  const provider = fakeProvider();
+  const maintenance = () => step(db, s, { provider, maintenance: true });
+  const maint = await maintenance();
+  eq([maint.begin.claimed, maint.begin.reason], [false, "maintenance"], "environment-disabled worker only runs maintenance");
+  eq((await noticeById(db, stamped.id)).state, "too_late", "ON maintenance ends the stamped tell at 72 hours");
+  eq(callsFor(provider, stamped.id), 0, "maintenance did not call the provider for the ended tell");
+  const unstamped = await addressChangeTell(db, s);
+  for (const interval of ["24 hours", "24 hours", "25 hours"]) {
+    await later(db, interval);
+    await maintenance();
+    const waiting = await noticeById(db, unstamped.id);
+    eq([waiting.state, waiting.first_offered_at, callsFor(provider, unstamped.id)], ["new", null, 0],
+      `after another ${interval} with only maintenance, the unoffered tell still waits`);
+  }
+  await step(db, s, { provider });
+  const delivered = await noticeById(db, unstamped.id);
+  eq([delivered.state, callsFor(provider, unstamped.id)], ["accepted", 1], "first leasing pass sends the surviving tell");
+  check(delivered.first_offered_at != null, "the leasing pass records the offer");
+});
+
+group("kk1_tell_on_toggle_between_pick_and_decide (KK1 Fable 4)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const provider = fakeProvider();
+  const out = await step(db, s, { provider, tamper: async (row, at) => {
+    if (row.notice_id === tell.id && at === "before_decide") {
+      const active = (await control(db)).last_claim_id;
+      await noticesSet(db, false);
+      await later(db, "1 second");
+      await noticesSet(db, true);
+      check(active != null && (await control(db)).last_claim_id === active, "OFF then ON keeps the active claim");
+    }
+  } });
+  const after = await noticeById(db, tell.id);
+  const decision = out.rows.find((row) => row.id === tell.id)?.steps.find(([name]) => name === "decide")?.[1];
+  eq([decision?.state, after.state, callsFor(provider, tell.id)], ["scheduled", "accepted", 1],
+    "the still-valid claim decides and sends once after toggling");
+  check(after.first_offered_at != null && after.first_offered_at < (await control(db)).on_since,
+    "the delivery retains its offer from before the toggle");
+});
+
+group("kk1_it_and_i_birth_guard (KK6 Opus 12)", async (db) => {
+  const s = await scene2(db);
+  const r = await scheduledReceipt(db, s);
+  const provider = fakeProvider({ answer: ({ envelope }) => envelope.text === "customer_receipt" ? "refuse" : "accept" });
+  await step(db, s, { provider });
+  eq((await receipt(db, r.id)).state, "send_failed", "fixture: the generic tell arises when the provider refuses a receipt");
+  const generic = await tellFor(db, r.id);
+  eq([generic.state, generic.delivery_owed, generic.first_offered_at], ["new", false, null],
+    "fan-out I: ordinary tell born unowed and unstamped");
+  const tell = await addressChangeTell(db, s);
+  eq([tell.state, tell.delivery_owed, tell.first_offered_at], ["new", true, null],
+    "begin_io IT: address-change tell born owed and unstamped");
+  const other = await s.w.user("catering_mgr");
+  const dashboard = (await deliveries(db, "kind = 'staff_dashboard_refund' and refund_id = $1", [r.id]))[0];
+  for (const [stepName, parent, owed, stamp, detail, label] of [
+    ["IT", tell, false, "null", "delivery_owed", "IT with owed false"],
+    ["I", tell, true, "null", "delivery_owed", "I with owed true"],
+    ["IT", dashboard, true, "null", "delivery_owed", "IT for a non-tell kind"],
+    ["IT", tell, true, "clock_timestamp()", "write_once", "IT with a forged start stamp"],
+  ]) {
+    await tryEdge(db, stepName, `insert into public.catering_refund_notices
+      (occurrence_id, kind, recipient_key, recipient_user_id, payment_id, refund_id, language, policy_mode,
+       policy_decided_at, state, delivery_owed, first_offered_at)
+      values ($1, $2, $3::uuid::text, $3::uuid, $4, $5, 'en', 'live', clock_timestamp(), 'new', $6, ${stamp})`,
+      [parent.occurrence_id, parent.kind, other, parent.payment_id, parent.refund_id, owed], detail, label);
+  }
+
+  const terminal = await addressChangeTell(db, s, { beforeAdmission: () =>
+    db.query("update public.users set active = false where id in ($1, $2, $3)", [s.mgr, s.owner, other]) });
+  eq([terminal.state, terminal.reason, terminal.delivery_owed, terminal.first_offered_at],
+    ["no_recipient", null, true, null], "IT: terminal tell born without an eligible staff recipient");
+  const terminalPass = await step(db, s, { provider });
+  check(!terminalPass.begin.rows.some((row) => row.notice_id === terminal.id), "terminal birth is never picked");
+  eq([(await noticeById(db, terminal.id)).first_offered_at, callsFor(provider, terminal.id)], [null, 0],
+    "terminal birth never gets a stamp or provider call");
+});
+
+group("kk3_owed_tell_offer_guard (KK3)", async (db) => {
+  const s = await scene2(db);
+  const tell = await addressChangeTell(db, s);
+  const ordinary = await ordinaryTellControls(db, s);
+  const b = await beginRaw(db);
+  check(b.rows.some((row) => row.notice_id === tell.id), "real claim picked the tell");
+  const unrelated = (await deliveries(db, "refund_id = $1 and kind = 'staff_dashboard_refund'", [ordinary]))[0];
+  check(b.rows.some((row) => row.notice_id === unrelated.id), "real claim also picked the unowed control");
+  const stamp = "update public.catering_refund_notices set first_offered_at = clock_timestamp() where id = $1";
+  await tryEdge(db, "O", stamp, [unrelated.id], "offer", "O refuses an unowed leased row");
+  await tryEdge(db, "O", "update public.catering_refund_notices set first_offered_at = first_offered_at - interval '1 second' where id = $1",
+    [tell.id], "offer", "O refuses to replace an existing stamp");
+
+  // Reset only the fixture's offer marker so each refusal exercises a would-be first write.
+  await fx(db, "update public.catering_refund_notices set first_offered_at = null where id = $1", [tell.id]);
+  for (const [stepName, assignment, detail, label] of [
+    ["D2", "first_offered_at = clock_timestamp(), state = 'deferred', evaluations = 1", "first_offered_at", "a legal D2 state change cannot stamp the row"],
+    ["lease", "first_offered_at = clock_timestamp()", "lease", "lease step cannot stamp the row"],
+    ["O", "first_offered_at = lease_until", "offer", "offer at the lease deadline is invalid"],
+    ["O", "first_offered_at = lease_until + interval '1 second'", "offer", "offer after the lease deadline is invalid"],
+    ["O", "first_offered_at = clock_timestamp(), lease_until = lease_until + interval '1 second'", "lease_by_edge", "O cannot move the lease deadline"],
+    ["O", "first_offered_at = clock_timestamp(), lease_claim = gen_random_uuid()", "lease_by_edge", "O cannot change the claim"],
+    ["O", "first_offered_at = clock_timestamp(), evaluations = 1", "offer", "O cannot change an unrelated column"],
+    ["D2", "delivery_owed = false, state = 'deferred', evaluations = 1", "delivery_owed", "owed identity cannot be cleared"],
+  ]) {
+    await tryEdge(db, stepName, `update public.catering_refund_notices set ${assignment} where id = $1`, [tell.id], detail, label);
+  }
+  await fx(db, "update public.catering_refund_notices set state = 'no_recipient' where id = $1", [tell.id]);
+  await tryEdge(db, "O", stamp, [tell.id], "offer", "O refuses a terminal row even while leased");
+  await fx(db, "update public.catering_refund_notices set state = 'new' where id = $1", [tell.id]);
+  await endRaw(db, b.claim_id);
+  await tryEdge(db, "O", stamp, [tell.id], "offer", "O refuses a row after its lease is released");
+});
+
+group("hh1_begin_io_tell_survives_a_long_off (HH1)", async (db) => {
+  for (const [fn, on] of [["catering_refund_notice_dated_ends", "v_on"],
+                          ["catering_refund_notice_decide", "c.on_since"],
+                          ["catering_refund_notice_begin_io", "c.on_since"]]) {
+    const body = fnBody(fn);
+    check(body.includes(`d.first_offered_at >= ${on}`), `${fn}: owed tells use the current ON period`);
+    check(body.includes("d.first_offered_at + public.catering_refund_notice_too_late() <= v_now"), `${fn}: owed tells use the inclusive first-offer deadline`);
+    check(body.includes("d.created_at + public.catering_refund_notice_too_late() <= v_now"), `${fn}: ordinary rows keep the creation deadline`);
+  }
+  check(fnBody("catering_refund_notice_begin_io").includes("d.send_not_before + public.catering_refund_notice_too_late() <= v_now"),
+    "B7 keeps the send_not_before deadline for receipts");
   const s = await scene2(db);
   const prov = fakeProvider();
   for (const [variant, passesWhileOff] of [["a", true], ["b", false]]) {
@@ -2215,6 +2566,21 @@ group("hh1_begin_io_tell_survives_a_long_off (HH1)", async (db) => {
   }
   await db.query("update public.catering_customers set email = 'customer-restored@example.test' where id = $1", [s.cust]);
 });
+
+const recoverySql = `insert into public.catering_refund_notice_occurrences
+      (kind, occurrence_key, decision, refund_id, payment_id, observed_seq, observed_status, observed_at, trigger_at)
+    values ($1, $2, $3, $4, $5, $6, $7, statement_timestamp(), statement_timestamp()) returning id`;
+const recoveryOwed = (db, r) => occurrences(db, "kind = 'recovery_owed' and refund_id = $1", [r.id]);
+const refundSightings = (db, r) => occurrences(db, "kind = 'refund_sighting' and refund_id = $1", [r.id]);
+const recoveryItems = (db, r) => occurrences(db, "kind = 'staff_reversal' and observed_status = 'succeeded' and refund_id = $1", [r.id]);
+const decideRaw = (db, b, row) => rpc(db, "catering_refund_notice_decide", [row.notice_id, b.claim_id, row.address_fp, row.principal, "open"]);
+
+async function sendStaffRow(db, b, row, provider) {
+  const io = await beginIo(db, b, row);
+  if (io.result !== "go") throw new Error(`staff fixture did not reach admission: ${js(io)}`);
+  const answer = await provider.send(io.envelope ?? envelopeFor(row), io.idempotency_key);
+  await rpc(db, "catering_refund_notice_settle", [row.notice_id, b.claim_id, answer.id ? "accepted" : "refused", answer.id ?? null, answer.code ?? null]);
+}
 
 group("hh2_no_receipt_scheduled_after_a_failure_notice (HH2)", async (db) => {
   const s = await scene2(db);
@@ -2284,16 +2650,21 @@ group("hh2_no_receipt_scheduled_after_a_failure_notice (HH2)", async (db) => {
   await seen(db, s, [r3], p3); await step(db, s, { provider: prov });
   eq((await receipt(db, r3.id)).state, "scheduled", "B1 fixture: the receipt is scheduled");
   await later(db, "32 minutes");
-  const occ = (await one(db, `insert into public.catering_refund_notice_occurrences (kind, occurrence_key, decision, refund_id, payment_id, observed_seq, observed_status, observed_at, trigger_at)
-      values ('staff_reversal', $1 || '@99', 'live', $1, $2, 99, 'failed', clock_timestamp(), clock_timestamp()) returning id`, [r3.id, p3.id])).id;
-  await fx(db, `insert into public.catering_refund_notices (occurrence_id, kind, recipient_key, payment_id, refund_id, recipient_user_id, language, policy_mode, policy_decided_at, state, reason)
-      values ($1, 'staff_reversal', $2::uuid::text, $3, $4, $2::uuid, 'en', 'live', clock_timestamp(), 'delivery_unknown', 'cutoff_reached')`, [occ, s.mgr, p3.id, r3.id]);
+  b = await beginRaw(db);
+  const rc3 = rowOf(b, (x) => x.kind === "customer_receipt" && x.refund_id === r3.id);
+  check(!!rc3, "B1 fixture: leased the due receipt before seeding the obligation");
+  await db.transaction(async (tx) => {
+    await tx.exec("select set_config('co_ops.refund_notice_step', 'RO', true)");
+    await tx.query(recoverySql, ["recovery_owed", `${r3.id}!1`, "live", r3.id, p3.id, 1, "failed"]);
+  });
   const before3 = custCalls(prov);
-  const rc3 = (await receipt(db, r3.id)).id;
-  const out3 = await step(db, s, { provider: prov });
-  const io3 = out3.rows.find((x) => x.id === rc3)?.steps.find((x) => x[0] === "begin_io")?.[1];
+  const current3 = await mirror(db, s, p3, [r3]);
+  eq(current3.result, "complete", "B1 fixture: current complete read token for the leased receipt");
+  const io3 = await beginIo(db, b, rc3, { token: current3.read_token });
   eq([io3?.result, io3?.why], ["no_call", "recovery_pending"], "B1: _begin_io re-checks the predicate under the payment lock and does not admit");
   eq([(await receipt(db, r3.id)).state, (await receipt(db, r3.id)).attempts, custCalls(prov) - before3], ["scheduled", 0, 0], "B1: …nothing written, no customer provider call");
+
+  await endRaw(db, b.claim_id);
 
   // ── B5: a same-key RETRY of an attempted receipt, after a failure notice was sent and the refund is back to `succeeded` ──
   const p4 = await s.w.pay(s.q, "balance", 9000, { customer: s.cust }); s.payments.set(p4.id, p4);
@@ -2313,6 +2684,453 @@ group("hh2_no_receipt_scheduled_after_a_failure_notice (HH2)", async (db) => {
   eq([io4?.result, io4?.reason], ["delivery_unknown", "withdrawn_after_attempt"], "B5: _begin_io reached the retry and re-checked the predicate");
   eq([(await receipt(db, r4.id)).state, (await receipt(db, r4.id)).reason, custCalls(prov) - before4], ["delivery_unknown", "withdrawn_after_attempt", 0],
     "B5: the retry is no longer allowed: delivery_unknown / withdrawn_after_attempt, no customer provider call");
+});
+
+group("kk2_recovery_owed_recorded_at_admission", async (db) => {
+  const s = await scene2(db);
+  for (const discovery of ["scan", "observe"]) {
+    const payment = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+    s.payments.set(payment.id, payment);
+    const r = refund(payment, 300, { status: "failed" });
+    const provider = fakeProvider();
+    await seen(db, s, [r], payment);
+    const claim = await beginRaw(db);
+    const failure = rowOf(claim, (row) => row.kind === "staff_reversal" && row.refund_id === r.id);
+    eq((await decideRaw(db, claim, failure)).state, "scheduled", `${discovery}: failure at sighting 1 is leased and decided`);
+    r.status = "succeeded";
+    await seen(db, s, [r], payment);
+    eq((await refundSightings(db, r)).map((x) => x.observed_status).sort(), ["failed", "succeeded"],
+      `${discovery}: observe committed sighting 2 before failure admission`);
+    r.status = "failed";
+    await mirror(db, s, payment, [r]);
+    await sendStaffRow(db, claim, failure, provider);
+    await endRaw(db, claim.claim_id);
+    r.status = "succeeded";
+    await mirror(db, s, payment, [r]);
+    await later(db, "1 minute");
+    if (discovery === "observe") eq((await observe(db)).sighted, 1, "observe: re-sights unchanged success directly");
+    await step(db, s, { provider });
+    const rc = await receipt(db, r.id);
+    eq([rc.state, rc.reason, rc.first_success_seen_at, rc.send_not_before, rc.recipient_decided_at, rc.attempts],
+      ["withheld", "failure_notified", null, null, null, 0], `${discovery}: re-sighting and GG5 withhold the never-scheduled receipt`);
+    const owed = await recoveryOwed(db, r);
+    eq(owed.map((x) => [Number(x.observed_seq), x.occurrence_key, x.observed_status, x.decision]),
+      [[2, `${r.id}!2`, "failed", "live"]], `${discovery}: B1 records the committed horizon, beyond the failure's own sighting`);
+    const successes = await recoveryItems(db, r);
+    eq(successes.map((x) => [Number(x.observed_seq), x.occurrence_key, x.decision]), [[3, `${r.id}@3`, "live"]],
+      `${discovery}: sighting 3 gives one live recovery`);
+    await later(db, "40 minutes");
+    for (let i = 0; i < 3; i++) await step(db, s, { provider });
+    eq([(await refundSightings(db, r)).length, (await recoveryItems(db, r)).length, custCalls(provider),
+      provider.calls.filter((call) => call.envelope.text === "staff_reversal").length],
+    [3, 1, 0, 2], `${discovery}: after the receipt hold and three replays, one failure call, one recovery call, zero customer calls`);
+  }
+});
+
+group("kk2_provider_refusal_keeps_obligation", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  await seen(db, s, [r]);
+  const b = await beginRaw(db);
+  const failure = rowOf(b, (row) => row.kind === "staff_reversal");
+  eq((await decideRaw(db, b, failure)).state, "scheduled", "failure email is decided before the provider refusal");
+  const refused = fakeProvider({ answer: "refuse" });
+  await sendStaffRow(db, b, failure, refused);
+  await endRaw(db, b.claim_id);
+  eq((await deliveries(db, "kind = 'staff_reversal' and refund_id = $1", [r.id])).map((row) => [row.state, row.last_error_code]),
+    [["send_failed", "validation_error"]],
+    "the initial failure email reached the provider and was refused");
+  r.status = "succeeded";
+  await mirror(db, s, s.p, [r]);
+  const provider = fakeProvider();
+  await step(db, s, { provider });
+  const rc = await receipt(db, r.id);
+  eq([rc.state, rc.reason, rc.send_not_before, custCalls(provider)], ["withheld", "failure_notified", null, 0],
+    "a definitive provider refusal cannot reopen automatic customer email");
+  eq([(await recoveryOwed(db, r)).length, (await recoveryItems(db, r)).length,
+    provider.calls.filter((call) => call.envelope.text === "staff_reversal").length], [1, 1, 1],
+  "the refusal retained the admitted obligation and success raised a staff recovery");
+});
+
+group("kk2_admission_and_obligation_roll_back_together", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  await seen(db, s, [r]);
+  const b = await beginRaw(db);
+  const failure = rowOf(b, (row) => row.kind === "staff_reversal");
+  eq((await decideRaw(db, b, failure)).state, "scheduled", "fixture: the failure is decided before admission");
+  const stored = async () => (await deliveries(db, "id = $1", [failure.notice_id]))[0];
+  await db.exec("begin");
+  try {
+    eq((await beginIo(db, b, failure)).result, "go", "B1 admits within the open transaction");
+    eq([(await stored()).attempts, (await recoveryOwed(db, r)).length], [1, 1], "B1 and RO are visible in that transaction");
+  } finally {
+    await db.exec("rollback");
+  }
+  eq([(await stored()).state, (await stored()).attempts, (await recoveryOwed(db, r)).length], ["scheduled", 0, 0],
+    "rollback discards the admission and its obligation together");
+  await fx(db, "delete from public.catering_refund_notice_occurrences where kind = 'refund_sighting' and refund_id = $1", [r.id]);
+  await refuses(() => beginIo(db, b, failure), "refund_notice_write_defect", "B1 for a failure with no sighting aborts");
+  const row = await stored();
+  eq([row.state, row.attempts, row.first_io_at, row.idempotency_key, (await recoveryOwed(db, r)).length],
+    ["scheduled", 0, null, null, 0], "the missing-sighting error leaves neither an attempted delivery nor an obligation");
+});
+
+group("kk2_failure_retry_and_s8_keep_one_horizon", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  const provider = fakeProvider({ answer: "server" });
+  await seen(db, s, [r]);
+  await step(db, s, { provider });
+  const failuresForRefund = () => deliveries(db, "kind = 'staff_reversal' and refund_id = $1", [r.id]);
+  let [failure] = await failuresForRefund();
+  eq([failure.state, failure.attempts, (await recoveryOwed(db, r)).length], ["possibly_sent", 1, 1],
+    "initial uncertain failure attempt records one obligation");
+  await later(db, "6 minutes");
+  await step(db, s, { provider });
+  [failure] = await failuresForRefund();
+  const keys = provider.calls.filter((call) => call.envelope.text === "staff_reversal").map((call) => call.key);
+  eq([failure.attempts, keys, (await recoveryOwed(db, r)).length], [2, [failure.idempotency_key, failure.idempotency_key], 1],
+    "a genuine B5 retry uses the same idempotency key and leaves one horizon");
+  await later(db, "24 hours");
+  const run = await step(db, s, { maintenance: true, provider });
+  [failure] = await failuresForRefund();
+  eq([run.begin.settled.S8 > 0, failure.state, failure.reason, (await recoveryOwed(db, r)).length],
+    [true, "delivery_unknown", "cutoff_reached", 1], "S8 ends the uncertain delivery without changing the obligation");
+  r.status = "succeeded";
+  await seen(db, s, [r]);
+  eq((await recoveryItems(db, r)).length, 1, "success still raises recovery after S8");
+});
+
+group("kk2_receipt_retry_after_recovery_closed", async (db) => {
+  const s = await scene2(db);
+  const r = await scheduledReceipt(db, s);
+  const uncertain = fakeProvider({ answer: "server" });
+  await step(db, s, { provider: uncertain });
+  const rc = await receipt(db, r.id);
+  eq([rc.state, rc.attempts, custCalls(uncertain)], ["possibly_sent", 1, 1], "fixture: original receipt attempt is uncertain");
+  r.status = "failed";
+  await seen(db, s, [r]);
+  const provider = fakeProvider();
+  await step(db, s, { provider, readOptions: () => ({ result: "list_failed" }) });
+  r.status = "succeeded";
+  await seen(db, s, [r]);
+  const [obligation] = await recoveryOwed(db, r);
+  const [recovery] = await recoveryItems(db, r);
+  const [delivery] = await deliveries(db, "occurrence_id = $1", [recovery?.id ?? null]);
+  eq([Boolean(obligation && recovery && obligation.observed_seq < recovery.observed_seq), recovery?.decision, delivery?.state], [true, "live", "new"],
+    "the surviving recovery delivery closes the open obligation before retry");
+  await later(db, "6 minutes");
+  const run = await step(db, s, { provider });
+  const entry = run.rows.find((row) => row.id === rc.id)?.steps.find(([name]) => name === "begin_io")?.[1];
+  const after = await receipt(db, r.id);
+  eq([entry?.result, entry?.reason, after.attempts, custCalls(provider), (await recoveryOwed(db, r)).length],
+    ["delivery_unknown", "withdrawn_after_attempt", 1, 0, 1], "receipt B5 still gates on the recorded obligation after recovery closed");
+});
+
+group("kk2_waiting_class_admission", async (db) => {
+  const s = await scene2(db);
+  const r = await scheduledReceipt(db, s);
+  await step(db, s);
+  r.status = "requires_action";
+  await seen(db, s, [r]);
+  const provider = fakeProvider();
+  await step(db, s, { provider });
+  eq((await recoveryOwed(db, r)).map((row) => [row.observed_status, Number(row.observed_seq), row.decision]),
+    [["requires_action", 2, "live"]], "B1 records the waiting-class reversal after a decided receipt");
+  eq(provider.calls.filter((x) => x.envelope.text === "staff_reversal").length, 1, "the waiting-class notice went through provider admission");
+});
+
+group("kk2_recovery_owed_key_checks", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300);
+  const args = (key, seq = 1, refundId = r.id, decision = "live", kind = "recovery_owed") =>
+    [kind, key, decision, refundId, s.p.id, seq, "failed"];
+  const valid = args(`${r.id}!1`);
+  const owed = await db.transaction(async (tx) => {
+    await tx.exec("select set_config('co_ops.refund_notice_step', 'RO', true)");
+    return one(tx, recoverySql, valid);
+  });
+  check(!!owed.id, "valid recovery_owed is admitted under RO");
+  for (const [label, params] of [
+    ["sighting delimiter", args(`${r.id}#1`)],
+    ["reversal delimiter", args(`${r.id}@1`)],
+    ["null horizon", args(`${r.id}!2`, null)],
+    ["null refund", args(`${r.id}!2`, 2, null)],
+    ["zero horizon", args(`${r.id}!0`, 0)],
+  ]) {
+    await tryEdge(db, "RO", recoverySql, params, "catering_refund_notice_occurrences_key", label);
+  }
+  await tryEdge(db, "I", recoverySql, args(`${r.id}!2`, 2), "refund_notice_bad_insert", "an ordinary insert cannot create RO");
+  await tryEdge(db, "RO", recoverySql, args(`${r.id}!2`, 2, r.id, "baseline"), "refund_notice_bad_insert", "RO cannot be baseline");
+  await tryEdge(db, "RO", recoverySql, args(`${r.id}#2`, 2, r.id, "live", "refund_sighting"), "refund_notice_bad_insert", "RO cannot insert a sighting");
+  await tryEdge(db, "I", `insert into public.catering_refund_notices
+    (occurrence_id, kind, recipient_key, recipient_user_id, payment_id, refund_id, language, policy_mode, policy_decided_at, state)
+    values ($1, 'staff_reversal', $2::uuid::text, $2, $3, $4, 'en', 'live', now(), 'new')`,
+  [owed.id, s.mgr, s.p.id, r.id], "occurrence", "a delivery cannot attach to an obligation");
+  await tryEdge(db, "RO", "update public.catering_refund_notice_occurrences set observed_status = 'canceled' where id = $1",
+    [owed.id], "refund_notice_occurrence_immutable", "the recorded obligation cannot be updated");
+  await tryEdge(db, "RO", "delete from public.catering_refund_notice_occurrences where id = $1",
+    [owed.id], "refund_notice_occurrence_immutable", "the recorded obligation cannot be deleted");
+});
+
+group("kk2_resighting_only_live_success", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  await seen(db, s, [r]);
+  const b = await beginRaw(db);
+  const failure = rowOf(b, (row) => row.kind === "staff_reversal");
+  await decideRaw(db, b, failure);
+  await sendStaffRow(db, b, failure, fakeProvider());
+  await endRaw(db, b.claim_id);
+  eq((await recoveryOwed(db, r)).length, 1, "there is a recovery obligation before mode changes");
+  r.status = "pending";
+  await seen(db, s, [r]);
+  eq((await observe(db)).sighted, 0, "an unchanged pending mirror is not re-sighted while recovery is owed");
+  await noticesSet(db, false);
+  r.status = "succeeded";
+  await mirror(db, s, s.p, [r]);
+  await noticesSet(db, true);
+  eq((await recoveryItems(db, r)).map((x) => x.decision), ["baseline"], "a natural status change at turn-on creates only a baseline recovery");
+  const baseline = await one(db, "select public.catering_refund_notice_fanout('set', 50, array[$1::uuid]) as f", [s.p.id]);
+  const tells = await one(db, "select public.catering_refund_notice_fanout('tells', 50, null) as f");
+  eq([Number(baseline.f.sighted), Number(tells.f.sighted), (await refundSightings(db, r)).length], [0, 0, 3],
+    "neither set nor tells re-sights the unchanged successful mirror");
+  await observe(db);
+  eq((await recoveryItems(db, r)).map((x) => [Number(x.observed_seq), x.decision]),
+    [[3, "baseline"], [4, "live"]], "the first live observation re-sights success even after baseline");
+  eq((await observe(db)).sighted, 0, "the live recovery closes the obligation");
+});
+
+group("kk2_resighting_overflow", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  await seen(db, s, [r]);
+  const b = await beginRaw(db);
+  const failure = rowOf(b, (row) => row.kind === "staff_reversal");
+  const customer = rowOf(b, (row) => row.kind === "customer_receipt");
+  await decideRaw(db, b, failure);
+  r.status = "succeeded";
+  await seen(db, s, [r]);
+  r.status = "failed";
+  await mirror(db, s, s.p, [r]);
+  await sendStaffRow(db, b, failure, fakeProvider());
+  r.status = "pending";
+  await mirror(db, s, s.p, [r]);
+  eq((await decideRaw(db, b, customer)).state, "held", "the receipt is held before recovery can raise");
+  await endRaw(db, b.claim_id);
+  r.status = "succeeded";
+  await mirror(db, s, s.p, [r]);
+  await later(db, "1 minute");
+  const payment = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+  await mirror(db, s, payment, [refund(payment, 300)]);
+  const limited = await observe(db, 1);
+  eq([limited.sighted, limited.overflow, (await recoveryItems(db, r)).length], [1, 1, 0],
+    "a more recent natural sighting exhausts the limit and the recovery re-sighting counts as overflow");
+  const edges = await one(db, "select public.catering_refund_notice_status_edges() as e");
+  const rc = await receipt(db, r.id);
+  eq([Number(edges.e.S1), rc.state, rc.send_not_before], [0, "held", null], "S1 never schedules the receipt between passes");
+  const next = await observe(db, 1);
+  const after = await receipt(db, r.id);
+  eq([next.sighted, next.overflow, (await recoveryItems(db, r)).length, after.state, after.reason, after.send_not_before],
+    [1, 0, 1, "withheld", "failure_notified", null], "the next pass raises the delayed recovery and withholds in the same transaction");
+});
+
+group("kk2_pre_admission_and_terminal_recovery", async (db) => {
+  const s = await scene2(db);
+  const r = refund(s.p, 300, { status: "failed" });
+  await seen(db, s, [r]);
+  const b = await beginRaw(db);
+  const failure = rowOf(b, (row) => row.kind === "staff_reversal");
+  const customer = rowOf(b, (row) => row.kind === "customer_receipt");
+  await decideRaw(db, b, failure);
+  eq((await decideRaw(db, b, customer)).state, "withheld", "a decided final failure withholds the receipt before staff admission");
+  r.status = "succeeded";
+  await seen(db, s, [r]);
+  eq((await recoveryItems(db, r)).map((o) => Number(o.observed_seq)), [2], "the withheld receipt yields a pre-admission recovery");
+  r.status = "failed";
+  await mirror(db, s, s.p, [r]);
+  await sendStaffRow(db, b, failure, fakeProvider());
+  await endRaw(db, b.claim_id);
+  r.status = "succeeded";
+  await seen(db, s, [r]);
+  eq([(await recoveryOwed(db, r)).map((o) => Number(o.observed_seq)), (await recoveryItems(db, r)).map((o) => Number(o.observed_seq))],
+    [[2], [2, 3]], "a recovery at the admission horizon cannot close the new obligation");
+  await step(db, s);
+
+  for (const terminal of ["suppressed", "no_recipient"]) {
+    const payment = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+    s.payments.set(payment.id, payment);
+    const rf = refund(payment, 300, { status: "failed" });
+    await seen(db, s, [rf], payment);
+    await step(db, s);
+    if (terminal === "no_recipient") await db.query("update public.users set active = false where id = $1", [s.mgr]);
+    rf.status = "succeeded";
+    await mirror(db, s, payment, [rf]);
+    const provider = fakeProvider();
+    for (let i = 0; i < 4; i++) {
+      await step(db, s, { provider, decideOutcome: (row) => row.kind === "staff_reversal" ? "staff_email_off" : envOutcome(row, ENV_OPEN) });
+    }
+    const [recovery] = await recoveryItems(db, rf);
+    eq([(await recoveryOwed(db, rf)).length, (await recoveryItems(db, rf)).length, (await refundSightings(db, rf)).length,
+      (await deliveries(db, "occurrence_id = $1", [recovery.id])).map((x) => x.state), provider.calls.length], [1, 1, 2, [terminal], 0],
+    `${terminal} closes the obligation without a provider call or a re-sighting loop`);
+  }
+});
+
+group("kk2_two_recipients_two_horizons", async (db) => {
+  const s = await scene2(db);
+  const gm = await s.w.user("gm", { email: "issuer-horizon@example.test" });
+  for (const different of [false, true]) {
+    const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+    s.payments.set(p.id, p);
+    await read(db, p, { refunds: [] });
+    const req = await request(db, s, p, { by: gm, amount: 300 });
+    const r = refund(p, 300, { status: "failed", request: req });
+    const provider = fakeProvider();
+    await seen(db, s, [r], p);
+    const b = await beginRaw(db);
+    const failures = b.rows.filter((row) => row.kind === "staff_reversal" && row.refund_id === r.id);
+    eq(failures.length, 2, "the failure was fanned out to the issuer and contact");
+    await decideRaw(db, b, failures[0]);
+    await sendStaffRow(db, b, failures[0], provider);
+    if (different) {
+      r.status = "succeeded";
+      await seen(db, s, [r], p);
+      r.status = "failed";
+      await mirror(db, s, p, [r]);
+    }
+    await decideRaw(db, b, failures[1]);
+    await sendStaffRow(db, b, failures[1], provider);
+    await endRaw(db, b.claim_id);
+    const expectedHorizons = different ? [1, 2] : [1];
+    eq((await recoveryOwed(db, r)).map((row) => Number(row.observed_seq)), expectedHorizons,
+      different ? "a sighting between admissions gives each its own horizon" : "two first admissions at one horizon append only one obligation");
+    r.status = "succeeded";
+    await seen(db, s, [r], p);
+    for (let i = 0; i < 3; i++) await step(db, s, { provider });
+    eq([(await recoveryOwed(db, r)).map((row) => Number(row.observed_seq)), (await recoveryItems(db, r)).map((row) => Number(row.observed_seq)),
+      (await refundSightings(db, r)).length, custCalls(provider)],
+    [expectedHorizons, different ? [2, 3] : [2], different ? 3 : 2, 0], "a qualifying later recovery closes each horizon and replays add nothing");
+  }
+});
+
+async function flapFixture(db, s, { accepted, gm = null }) {
+  const p = await s.w.pay(s.q, "balance", 9000, { customer: s.cust });
+  s.payments.set(p.id, p);
+  await read(db, p, { refunds: [] });
+  const req = gm ? await request(db, s, p, { by: gm, amount: 300 }) : null;
+  const r = refund(p, 300, { status: accepted ? "succeeded" : "failed", request: req });
+  const provider = fakeProvider();
+  if (accepted) {
+    await seen(db, s, [r], p);
+    await step(db, s, { provider });
+    await later(db, "32 minutes");
+    await step(db, s, { provider });
+    eq((await receipt(db, r.id)).state, "accepted", "fixture: customer receipt is already accepted");
+    r.status = "failed";
+    await seen(db, s, [r], p);
+  } else {
+    await mirror(db, s, p, [r]);
+    await fx(db, "update public.catering_payments set status = 'due' where id = $1", [p.id]);
+    await observe(db);
+    await fx(db, "update public.catering_payments set status = 'paid' where id = $1", [p.id]);
+    check(!await receipt(db, r.id), "fixture: first sighting on an ineligible payment created no receipt");
+  }
+  await step(db, s, { provider });
+  const failuresSent = provider.calls.filter((call) => call.envelope.text === "staff_reversal").length;
+  eq(failuresSent, gm ? 2 : 1, "fixture: the failure was sent to every intended recipient");
+  const horizon = (await refundSightings(db, r)).length;
+  r.status = "succeeded";
+  await seen(db, s, [r], p);
+  const [first] = await recoveryItems(db, r);
+  eq([Number(first.observed_seq), first.decision], [horizon + 1, "live"], "the first live recovery is raised after the admission horizon");
+  return { p, r, provider, horizon, first };
+}
+
+async function proveFlapReplacement(db, s, { p, r, provider, horizon, first }, expectedRecipients) {
+  r.status = "failed";
+  await mirror(db, s, p, [r]);
+  const flop = await beginRaw(db);
+  await endRaw(db, flop.claim_id);
+  r.status = "succeeded";
+  await mirror(db, s, p, [r]);
+  const before = provider.calls.length;
+  const customerBefore = custCalls(provider);
+  const firstStates = (await deliveries(db, "occurrence_id = $1", [first.id])).map((row) => row.state).sort();
+  await step(db, s, { provider });
+  const items = await recoveryItems(db, r);
+  const replacement = items.find((row) => Number(row.observed_seq) === horizon + 3);
+  eq([items.length, replacement?.decision], [2, "live"], "the next success raises exactly one live replacement after the failed flap");
+  eq((await deliveries(db, "occurrence_id = $1", [replacement?.id ?? first.id])).map((row) => row.state),
+    expectedRecipients.map(() => "accepted"), "every replacement delivery is accepted");
+  const after = provider.calls.slice(before).filter((call) => call.envelope.text === "staff_reversal");
+  eq(after.map((call) => call.envelope.to).sort(), expectedRecipients.toSorted(), "the replacement calls the provider once per intended recipient");
+  for (let i = 0; i < 3; i++) await step(db, s, { provider });
+  eq([(await refundSightings(db, r)).length, (await recoveryItems(db, r)).length, provider.calls.length, custCalls(provider)],
+    [horizon + 3, 2, before + after.length, customerBefore], "three later scans add neither a sighting nor an item nor a provider call");
+  eq((await recoveryOwed(db, r)).map((row) => Number(row.observed_seq)), [horizon], "the original obligation remains stored");
+  return firstStates;
+}
+
+group("kk4_two_flaps_replace_wholly_obsolete_recovery", async (db) => {
+  const s = await scene2(db);
+  for (const accepted of [false, true]) {
+    const f = await flapFixture(db, s, { accepted });
+    eq(await proveFlapReplacement(db, s, f, ["mgr@example.test"]), ["obsolete"],
+      "before replacement, the first recovery's sole delivery is obsolete");
+  }
+});
+
+group("kk7_partial_delivery_reopens_recovery", async (db) => {
+  const s = await scene2(db);
+  const gm = await s.w.user("gm", { email: "issuer-flap@example.test" });
+  for (const accepted of [false, true]) {
+    const f = await flapFixture(db, s, { accepted, gm });
+    const b = await beginRaw(db);
+    const recoveries = b.rows.filter((row) => row.kind === "staff_reversal" && row.refund_id === f.r.id);
+    eq(recoveries.length, 2, "both recovery recipients were leased");
+    const first = recoveries[0];
+    await decideRaw(db, b, first);
+    await sendStaffRow(db, b, first, f.provider);
+    await endRaw(db, b.claim_id);
+    eq(await proveFlapReplacement(db, s, f, ["issuer-flap@example.test", "mgr@example.test"]),
+      ["accepted", "obsolete"], "first recovery reached X before Y was obsoleted by the flap");
+    const recoveryCalls = f.provider.calls.filter((call) => call.envelope.text === "staff_reversal").slice(2);
+    eq(recoveryCalls.filter((call) => call.envelope.to === first.address).length, 2, "X gets at most the original and replacement recovery");
+    eq(recoveryCalls.filter((call) => call.envelope.to !== first.address).length, 1, "Y gets the replacement recovery once");
+  }
+});
+
+group("kk7_duplicate_destination_siblings", async (db) => {
+  const s = await scene2(db);
+  const gm = await s.w.user("gm", { email: "issuer-duplicate@example.test" });
+  for (const flap of [true, false]) {
+    const f = await flapFixture(db, s, { accepted: false, gm });
+    const b = await beginRaw(db);
+    const noticeRows = b.rows.filter((row) => row.kind === "staff_reversal" && row.refund_id === f.r.id);
+    eq(noticeRows.length, 2, "the recovery has two frozen recipient users");
+    const [first, second] = noticeRows;
+    await decideRaw(db, b, first);
+    if (!flap) await sendStaffRow(db, b, first, f.provider);
+    await db.query("update public.users set email = 'temporary-dedup-move@example.test' where id = $1", [first.principal]);
+    await db.query("update public.users set email = $2 where id = $1", [second.principal, first.address]);
+    await decideRaw(db, b, second);
+    await db.query("update public.users set email = $2 where id = $1", [second.principal, second.address]);
+    await db.query("update public.users set email = $2 where id = $1", [first.principal, first.address]);
+    await endRaw(db, b.claim_id);
+    const siblings = await deliveries(db, "occurrence_id = $1", [f.first.id]);
+    eq(siblings.find((row) => row.id === second.notice_id)?.reason, "duplicate_destination",
+      "the second decided delivery is obsolete because the sibling already froze the mailbox");
+    if (flap) {
+      eq(await proveFlapReplacement(db, s, f, ["issuer-duplicate@example.test", "mgr@example.test"]),
+        ["obsolete", "obsolete"], "a flap obsoletes the only surviving sibling, so one replacement is raised");
+    } else {
+      for (let i = 0; i < 3; i++) await step(db, s, { provider: f.provider });
+      eq([(await recoveryOwed(db, f.r)).length, (await refundSightings(db, f.r)).length, (await recoveryItems(db, f.r)).length],
+        [1, f.horizon + 1, 1], "an accepted delivery with only a duplicate-destination sibling closes the obligation");
+    }
+  }
 });
 
 // @@GROUPS-END@@

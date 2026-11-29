@@ -222,7 +222,21 @@ describe("executable proofs (PGlite)", () => {
       "dated_end_of_every_state", "off_runs_only_the_dated_ends", "policy_is_written_by_the_insert", "reversal_follows_b2s_own_sighting",
       "tell_waits_for_success", "reversal_sentence_frozen_at_admission", "begin_io_requires_a_fresh_complete_read_of_the_current_pi",
       "retry_rechecks_everything", "bb7_observe_newest_first_and_overflow_counted", "bb7_reversal_during_off_after_accepted_receipt",
-      "bb5_cleanup_procedure_is_executable", "no_row_is_stuck"]) {
+      "bb5_cleanup_procedure_is_executable", "no_row_is_stuck",
+      "kk3_obligation_catalog_drift", "kk1_delayed_first_on_lease",
+      "kk1_first_lease_no_off_73h", "kk1_offer_write_once_on_release_and_repick",
+      "kk5_deferred_same_period_outage", "kk1_old_period_stamp_survives_off",
+      "kk8_owed_tell_d8_and_b7_periods", "kk9_maintenance_without_leasing",
+      "kk1_tell_on_toggle_between_pick_and_decide", "kk1_it_and_i_birth_guard",
+      "kk3_owed_tell_offer_guard", "hh1_begin_io_tell_survives_a_long_off",
+      "hh2_no_receipt_scheduled_after_a_failure_notice", "kk2_recovery_owed_recorded_at_admission",
+      "kk2_provider_refusal_keeps_obligation", "kk2_admission_and_obligation_roll_back_together",
+      "kk2_failure_retry_and_s8_keep_one_horizon", "kk2_receipt_retry_after_recovery_closed",
+      "kk2_waiting_class_admission", "kk2_recovery_owed_key_checks",
+      "kk2_resighting_only_live_success", "kk2_resighting_overflow",
+      "kk2_pre_admission_and_terminal_recovery", "kk2_two_recipients_two_horizons",
+      "kk4_two_flaps_replace_wholly_obsolete_recovery", "kk7_partial_delivery_reopens_recovery",
+      "kk7_duplicate_destination_siblings"]) {
       expect(out).toMatch(new RegExp(`^ok   GROUP ${g}`, "m"));
     }
   }, 1_500_000);
