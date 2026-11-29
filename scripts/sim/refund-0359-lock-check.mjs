@@ -56,6 +56,18 @@
  * NO mirror row anywhere on the sim (the bulk stamps touch every state row: only the fixture's may exist); the stand-in
  * names free; every table the cleanup deletes from owned by the runner, with no DELETE row trigger and no forced RLS.
  * The printed fixture ids let an operator remove stranded rows by hand after an interrupted run.
+ *
+ * STAGES (refund Part B2, PLAN-refundB23.md 4.2, BB-5, O2-9, O3-15): `--stage 0362` re-runs every step on a sim
+ * where 0362 is applied. It then REQUIRES the real catering_refund_b2_ready() (owned by F4's owner, 0362 installed and
+ * intact) and NO catering_refund_b3_ready(); requires notices recorded OFF and no B2 row at the start; records in
+ * `f.created` exactly the stand-ins IT created (the B3 one only) and its cleanup, leftover check and pre-flight act on
+ * that list alone (the real b2_ready is never touched). It opens the gate with the REAL operator statement
+ * `catering_refund_notices_set(true)` BEFORE any fixture row exists (its baseline then writes nothing: asserted in the
+ * same transaction, else it rolls back) and closes it with `notices_set(false)` in the cleanup: the control row's
+ * `transitions` grows by 2 and two `catering.refund.notices_switch` audit rows remain (SIM ONLY, stated). Any B2 row on
+ * a fixture payment is removed first by 0362's ONE cleanup order (control row FOR UPDATE -> the two update guards off
+ * -> deliveries -> occurrences -> guards on -> installed() true, else rollback). 0362's definitions are fingerprinted
+ * at the start and after the cleanup: unchanged. `--stage 0362 --self-test` runs offline on the 0362 PGlite base.
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -135,7 +147,7 @@ export function fixture() {
   return { tag: `SIM-0359v2-LOCK-${id.slice(0, 8)}`, shop: randomUUID(), owner: randomUUID(),
     q: ix.map(() => randomUUID()), p: ix.map(() => randomUUID()), pi: ix.map(() => `pi_sim0359v2lock_${hex()}`), ch: ix.map(() => `ch_sim0359v2lock_${hex()}`),
     evCover: `evt_sim0359v2lock_cover_${hex()}`, pre4: randomUUID(), pre6: randomUUID(), re6: `re_sim0359v2lock_${hex()}`, re12: `re_sim0359v2lock_${hex()}`,
-    re13: `re_sim0359v2lock_${hex()}`, standIns: false };
+    re13: `re_sim0359v2lock_${hex()}`, standIns: false, created: [], opened: false };
 }
 const SVC = 'service_role';
 const ownerFacts = (f, i) => `jsonb_build_object('payment_intent', ${q(f.pi[i])}, 'charge', ${q(f.ch[i])}, 'currency', 'usd', 'livemode', false, 'captured', 30000,
@@ -167,7 +179,9 @@ const sweepBody = () => capture(callInto('public.catering_refund_sweep_begin(5)'
 const mainRefundedBody = (f, i) => capture(`update public.catering_payments set status = 'refunded' where id = ${q(f.p[i])};
     get diagnostics n = row_count; r := jsonb_build_object('rows', n);`, 'n bigint;');
 
-export function fixtureSQL(f) {
+/** The stand-ins the fixture creates at a stage: both at 0359, only B3 at 0362 (the real b2_ready is 0362's). */
+export const standInsFor = stage => (stage === '0362' ? ['b3'] : ['b2', 'b3']);
+export function fixtureSQL(f, stage = '0359') {
   return `begin;
     insert into public.locations(id,name,code,type,active) values(${q(f.shop)},${q(f.tag)},${q(f.tag)},'permanent',true);
     insert into public.users(id,name,role,pin_hash,active) values(${q(f.owner)},${q(f.tag)},'owner','SIM-NO-VALID-CREDENTIAL',true);
@@ -176,12 +190,31 @@ export function fixtureSQL(f) {
       ${f.p.map((id, i) => `(${q(id)},${q(f.q[i])},'deposit',30000,'paid','stripe',${q(f.pi[i])},clock_timestamp()-interval '1 day')`).join(',')};
     insert into public.stripe_events(id,type,livemode,payload,location_id,received_at) values
       (${q(f.evCover)},'ping',false,jsonb_build_object('id',${q(f.evCover)},'synthetic',${q(f.tag)}),null,clock_timestamp()-interval '30 days');
-    create function public.catering_refund_b2_ready() returns boolean language sql stable as $$ select true $$;
-    create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$;
-    revoke all on function public.catering_refund_b2_ready() from public, anon, authenticated, service_role;
-    revoke all on function public.catering_refund_b3_ready() from public, anon, authenticated, service_role;
+    ${standInsFor(stage).map(x => `create function public.catering_refund_${x}_ready() returns boolean language sql stable as $$ select true $$;
+    revoke all on function public.catering_refund_${x}_ready() from public, anon, authenticated, service_role;`).join('\n    ')}
     commit;`;
 }
+/** Stage 0362: the REAL operator statement opens B2 before any fixture row exists; its baseline must write nothing. */
+export const OPEN_NOTICES_SQL = `begin;
+  select public.catering_refund_notices_set(true);
+  do $chk$ begin
+    if exists (select 1 from public.catering_refund_notice_occurrences) or exists (select 1 from public.catering_refund_notices) then
+      raise exception 'stage 0362: the turn-on baseline wrote B2 rows on this sim (rows to baseline exist): refusing';
+    end if;
+  end $chk$;
+  commit;`;
+/** 0362's ONE cleanup order (its header, BB5) for any B2 row on the fixture's payments. */
+const B2_CLEANUP = P => `select 1 from public.catering_refund_notice_control where id for update;
+    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
+    delete from public.catering_refund_notices where payment_id = any(${P});
+    delete from public.catering_refund_notice_occurrences where payment_id = any(${P});
+    alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
+    alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd;
+    do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: 0362 installed() is false'; end if; end $inst$;`;
+/** Stage 0362: 0362's definitions, fingerprinted (start / after the cleanup must agree). */
+export const B2_DEFS_SQL = `select coalesce(md5(string_agg(p.proname || '(' || oidvectortypes(p.proargtypes) || '):' || md5(p.prosrc), '|' order by 1)), '') as defs
+  from pg_proc p where p.pronamespace = 'public'::regnamespace and (p.proname like 'catering\\_refund\\_notice%' or p.proname = 'catering_refund_b2_ready')`;
 /** The armed-25-hours-ago request rows of steps 3b / 4b (an INSERT: the write-once guard governs UPDATEs only). */
 const preArmedSQL = (f, i, id) => `begin;
   insert into public.catering_refund_requests(id,payment_id,quote_id,location_id,client_token,amount_cents,reason_code,trigger_kind,requested_by,status,attempts,
@@ -204,9 +237,10 @@ const pArr = f => `array[${f.p.map(q).join(',')}]::uuid[]`;
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
     last_pass_complete = null where id`;
-export function cleanupSQL(f) {
+export function cleanupSQL(f, stage = '0359') {
   const P = pArr(f);
   return `begin;
+    ${stage === '0362' ? B2_CLEANUP(P) : ''}
     delete from public.catering_refund_observed where payment_id = any(${P});
     delete from public.catering_refund_payment_state where payment_id = any(${P});
     delete from public.catering_refund_requests where payment_id = any(${P});
@@ -219,11 +253,12 @@ export function cleanupSQL(f) {
     delete from public.user_locations where user_id = ${q(f.owner)};
     delete from public.users where id = ${q(f.owner)};
     delete from public.locations where id = ${q(f.shop)};
-    ${f.standIns ? 'drop function if exists public.catering_refund_b2_ready(); drop function if exists public.catering_refund_b3_ready();' : ''}
+    ${f.created.map(x => `drop function if exists public.catering_refund_${x}_ready();`).join(' ')}
+    ${stage === '0362' && f.opened ? 'select public.catering_refund_notices_set(false);' : ''}
     ${RESTORE_OBSERVATION};
     commit;`;
 }
-export function leftoverSQL(f) {
+export function leftoverSQL(f, stage = '0359') {
   const P = pArr(f);
   return `select
     (select count(*) from public.catering_refund_observed where payment_id = any(${P}))::int
@@ -238,7 +273,12 @@ export function leftoverSQL(f) {
     + (select count(*) from public.users where id = ${q(f.owner)})::int
     + (select count(*) from public.locations where id = ${q(f.shop)})::int as leftovers,
     (select count(*) from public.catering_refund_payment_state)::int + (select count(*) from public.catering_refund_observed)::int as b1_rows_anywhere,
-    (to_regprocedure('public.catering_refund_b2_ready()') is not null or to_regprocedure('public.catering_refund_b3_ready()') is not null) as stand_ins_left,
+    ${stage === '0362'
+      ? `(to_regprocedure('public.catering_refund_b3_ready()') is not null) as stand_ins_left,
+    (public.catering_refund_notices_installed() and not (select notices_on from public.catering_refund_notice_control)) as b2_intact_off,
+    ((select count(*) from public.catering_refund_notice_occurrences where payment_id = any(${P}))
+      + (select count(*) from public.catering_refund_notices where payment_id = any(${P})))::int as b2_rows,`
+      : `(to_regprocedure('public.catering_refund_b2_ready()') is not null or to_regprocedure('public.catering_refund_b3_ready()') is not null) as stand_ins_left,`}
     ${OBSERVATION_PRISTINE} as observation_pristine`;
 }
 const OBSERVATION_PRISTINE = `coalesce((select count(*) = 1 and bool_and(not o.observe_on and o.transitions = 0 and o.transitioned_at is null and o.resumed_at is null and o.lease_until is null
@@ -257,7 +297,7 @@ const WORKER = ['catering_refund_read_begin(uuid)', 'catering_refund_record_read
   'catering_refund_arm(uuid,uuid,integer)', 'catering_refund_finish(uuid,text,jsonb,text,text)', 'catering_refund_cancel_unarmed(uuid,text)',
   'catering_refund_release(uuid,uuid,uuid,text,text,boolean,text)', 'catering_refund_attach(uuid,uuid,text,uuid,text)', 'catering_refund_sweep_begin(integer)'];
 /** FIRST request: read-only (see the header). */
-export async function preflight(query) {
+export async function preflight(query, stage = '0359') {
   const rows = await query(`begin read only; set local statement_timeout = '10s';
     select (to_regclass('public.catering_refund_observed') is not null) as installed,
       (select count(*) from supabase_migrations.schema_migrations where name = '0359_catering_refund_mirror')::int as recorded,
@@ -266,7 +306,16 @@ export async function preflight(query) {
       ${OBSERVATION_PRISTINE} as observation_pristine,
       (select count(*) from public.catering_refund_payment_state)::int as state_rows,
       (select count(*) from public.catering_refund_observed)::int as mirror_rows,
-      (to_regprocedure('public.catering_refund_b2_ready()') is null and to_regprocedure('public.catering_refund_b3_ready()') is null) as stand_ins_free,
+      ${stage === '0362'
+        ? `(to_regprocedure('public.catering_refund_b3_ready()') is null
+            and to_regprocedure('public.catering_refund_b2_ready()') is not null
+            and (select p.proowner from pg_proc p where p.oid = to_regprocedure('public.catering_refund_b2_ready()'))
+              = (select p.proowner from pg_proc p where p.oid = 'public.catering_refund_parts_ready()'::regprocedure)
+            and public.catering_refund_notices_installed()
+            and not (select c.notices_on from public.catering_refund_notice_control c)
+            and not exists (select 1 from public.catering_refund_notice_occurrences)
+            and not exists (select 1 from public.catering_refund_notices)) as stand_ins_free,`
+        : `(to_regprocedure('public.catering_refund_b2_ready()') is null and to_regprocedure('public.catering_refund_b3_ready()') is null) as stand_ins_free,`}
       (select coalesce(string_agg(t, ',' order by t), '') from unnest(array[${CLEANED.map(q).join(',')}]::text[]) t
         where to_regclass('public.' || t) is null
            or not pg_has_role(current_user, (select relowner from pg_class where oid = to_regclass('public.' || t)), 'USAGE')
@@ -279,7 +328,9 @@ export async function preflight(query) {
   assert.equal(r.worker_ok, true, 'service_role cannot execute the worker surface'); assert.equal(r.operator_ok, true, 'the operator statement is missing');
   assert.equal(r.observation_pristine, true, 'the observation row is not in its install state (observation was used here): this proof only runs on a sim that never recorded ON');
   assert.equal(r.state_rows + r.mirror_rows, 0, 'B1 state or mirror rows exist: the bulk stamps would touch rows this proof did not create');
-  assert.equal(r.stand_ins_free, true, 'catering_refund_b2_ready / _b3_ready exist: B2 / B3 are installed or a stand-in was left behind');
+  assert.equal(r.stand_ins_free, true, stage === '0362'
+    ? 'stage 0362 needs the REAL catering_refund_b2_ready (0362 installed and intact, owned by F4\'s owner), notices recorded OFF, no B2 row, and NO catering_refund_b3_ready'
+    : 'catering_refund_b2_ready / _b3_ready exist: B2 / B3 are installed or a stand-in was left behind');
   assert.equal(r.not_cleanable, '', `the cleanup could not delete from: ${r.not_cleanable}`);
   return r;
 }
@@ -298,8 +349,9 @@ export async function fixturePreflight(query) {
 }
 
 const one = async (query, sql) => (await query(sql))[0];
-export async function runProof(query, { log = console.log, selfTest = false } = {}) {
-  await preflight(query);
+export async function runProof(query, { log = console.log, selfTest = false, stage = '0359' } = {}) {
+  await preflight(query, stage);
+  const defsAtStart = stage === '0362' ? (await query(B2_DEFS_SQL))[0]?.defs : null;
   await fixturePreflight(query);
   const f = fixture();
   log(`FIXTURE ${JSON.stringify(f)}`);
@@ -326,7 +378,14 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
   const noDeadlock = x => { for (const side of [x.holder, x.racer]) assert.ok(side?.err === undefined || side?.state !== '40P01', `no session may be aborted by a deadlock (40P01): ${JSON.stringify(side)?.slice(0, 300)}`); };
   let fixtureMade = false;
   try {
-    await step('fixture (committed, synthetic, tagged; B2 / B3 stand-ins)', async () => { await raw(fixtureSQL(f)); fixtureMade = true; f.standIns = true; return f.tag; });
+    if (stage === '0362') {
+      // [O3-15] the gate opens BEFORE any fixture row exists, so its baseline writes nothing that blocks the cleanup
+      await step('stage 0362: notices recorded ON by the REAL operator statement; its baseline wrote no B2 row', async () => { await raw(OPEN_NOTICES_SQL); f.opened = true; return 'opened'; });
+      if (!f.opened) throw new Error('stage 0362: the gate could not be opened');
+    }
+    await step(`fixture (committed, synthetic, tagged; ${stage === '0362' ? 'the B3 stand-in only, B2 real' : 'B2 / B3 stand-ins'})`, async () => {
+      await raw(fixtureSQL(f, stage)); fixtureMade = true; f.standIns = true; f.created = standInsFor(stage); return f.tag;
+    });
     if (!fixtureMade) throw new Error('no fixture');
 
     await step('1 RESERVE vs RESERVE on one payment: the second waits, then nothing_refundable (the first row blocks the payment)', async () => {
@@ -519,36 +578,48 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
     });
   } finally {
     await step('cleanup: every fixture row deleted by id, stand-ins dropped, observation back to its install state; a second read proves it', async () => {
-      await raw(cleanupSQL(f));
-      const s = await one(query, leftoverSQL(f));
+      await raw(cleanupSQL(f, stage));
+      const s = await one(query, leftoverSQL(f, stage));
       assert.equal(s.leftovers, 0, `rows left: ${s.leftovers} (fixture ids above)`);
       assert.equal(s.b1_rows_anywhere, 0, 'B1 state / mirror rows left on the project');
-      assert.equal(s.stand_ins_left, false, 'a B2 / B3 stand-in is left');
+      assert.equal(s.stand_ins_left, false, 'a stand-in this run created is left');
       assert.equal(s.observation_pristine, true, 'the observation row is not back to its install state');
+      if (stage === '0362') {
+        assert.equal(s.b2_intact_off, true, 'stage 0362: 0362 is not installed-and-intact with notices OFF after the cleanup');
+        assert.equal(s.b2_rows, 0, 'stage 0362: B2 rows left on the fixture payments');
+        assert.equal((await query(B2_DEFS_SQL))[0]?.defs, defsAtStart, 'stage 0362: 0362\'s definitions moved during the run');
+        return 'leftovers=0, b1_rows=0, stand_ins (B3) dropped, observation=install state, B2 intact + OFF, B2 rows=0, 0362 definitions unchanged';
+      }
       return 'leftovers=0, b1_rows=0, stand_ins=0, observation=install state';
     });
   }
+  log(`STAGE ${stage}`);
   log(failed ? `FAIL refund-0359 v2 lock check: ${failed} step(s) failed${selfTest ? ' (self-test, single session)' : ''}`
     : `PASS refund-0359 v2 lock check: all steps${selfTest ? ' (SELF-TEST, ONE PGlite session: the plumbing and each statement sequentially, holder then racer; NO lock wait observed; the two-session run is the lead\'s, on the sim)' : ' with observed waits'}`);
   return failed;
 }
 
 /** OFFLINE: the same fixture, statements and committed outcomes on PGlite (the harness's real 0357 -> 0358 -> 0359). */
-export async function selfTest(log = console.log) {
+export async function selfTest(log = console.log, stage = '0359') {
+  if (stage === '0362') process.env.REFUND_HARNESS_STAGE = '0362';
   const H = await import('../sql-harness-0359-lib.mjs');
   const db = await H.base();
   await db.exec(`alter table public.users add column pin_hash text not null;
-    alter table public.locations add column name text, add column type text;
+    alter table public.locations add column if not exists name text, add column type text;
     create schema supabase_migrations; create table supabase_migrations.schema_migrations (version text primary key, name text, statements text[]);
     insert into supabase_migrations.schema_migrations (version, name) values ('20261128000000', '0359_catering_refund_mirror');`);
   const query = async sql => { const res = await db.exec(sql); const withRows = res.filter(r => r.fields?.length); return withRows.length ? withRows[withRows.length - 1].rows : []; };
-  try { return await runProof(query, { log, selfTest: true }); } finally { await db.close(); }
+  try { return await runProof(query, { log, selfTest: true, stage }); } finally { await db.close(); }
 }
 
-export async function main(args = process.argv.slice(2)) {
-  if (args.length === 1 && args[0] === '--self-test') return selfTest();
+export async function main(argv = process.argv.slice(2)) {
+  const at = argv.indexOf('--stage');
+  const stage = at > -1 ? argv[at + 1] : '0359';
+  if (stage !== '0359' && stage !== '0362') throw new Error('--stage must be 0359 or 0362');
+  const args = at > -1 ? argv.filter((_, i) => i !== at && i !== at + 1) : argv;
+  if (args.length === 1 && args[0] === '--self-test') return selfTest(console.log, stage);
   const ref = projectRef(args, true); // SIM ONLY: refuses prod and every other ref
-  return runProof(managementQuery(ref, process.env.SUPABASE_ACCESS_TOKEN));
+  return runProof(managementQuery(ref, process.env.SUPABASE_ACCESS_TOKEN), { stage });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   Promise.resolve().then(() => main()).then(failed => { process.exitCode = failed ? 1 : 0; }).catch(error => {

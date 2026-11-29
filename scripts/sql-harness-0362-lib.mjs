@@ -38,7 +38,7 @@ export const B2_DEPENDENCIES = `
 `;
 
 export async function base0362({ upTo = "0362", sql = M0362 } = {}) {
-  const db = await base({ upTo: "0359" });
+  const db = await base({ upTo: "0359only" });
   await db.exec(B2_DEPENDENCIES);
   if (upTo === "0359") return db;
   await db.exec(sql);

@@ -3,7 +3,13 @@
  * ONLY: PGlite, in memory. CC owns the Supabase sim / prod gate; this never touches a real database, makes no network
  * call and holds no key.
  *
- *   node scripts/sql-harness-0359.mjs
+ *   node scripts/sql-harness-0359.mjs [--stage 0359|0362] [--only <text>]
+ *
+ * STAGES (plan PLAN-refundB23.md 4.2, BB-5): `--stage 0362` runs every group on 0359 + the REAL 0362 (the readiness
+ * fixture opens B2 through the real operator statement; the destructive F4 cases run in their own disposable
+ * databases; the family assertion adds 0362's named functions and checks the per-function rules on 0359's lists
+ * only; 0362's definitions are fingerprinted before the first group and after the last, and must not move). Groups that
+ * are about the readiness STAND-INS themselves run on the 0359-only base, said in their output.
  *
  * The base is scripts/sql-harness-0359-lib.mjs (the REAL DDL 0359 depends on, then the REAL 0357 -> 0358 -> 0359);
  * the scenario toolkit is scripts/sql-harness-0359-kit.mjs (time moves with elapse(), never by mocking the clock).
@@ -24,7 +30,15 @@
  */
 import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
-import { base, withPartsReady, M0359, one, rows, count, fingerprints } from "./sql-harness-0359-lib.mjs";
+{
+  const at = process.argv.indexOf("--stage");
+  if (at > -1) {
+    const v = process.argv[at + 1];
+    if (v !== "0359" && v !== "0362") { console.error(`--stage must be 0359 or 0362 (got ${v})`); process.exit(2); }
+    process.env.REFUND_HARNESS_STAGE = v;
+  }
+}
+import { base, withPartsReady, M0359, one, rows, count, fingerprints, stage } from "./sql-harness-0359-lib.mjs";
 import {
   rpc, asService, world, ownerOf, refundOf, listsOf, begin, record, read, figures, elapse, ledger, observing,
   requestRow, stateRow, mirror,
@@ -276,8 +290,14 @@ await group("install_shape", async (db) => {
       has_function_privilege('service_role', p.oid, 'EXECUTE') as svc, has_function_privilege('anon', p.oid, 'EXECUTE') as anon,
       has_function_privilege('authenticated', p.oid, 'EXECUTE') as auth, has_function_privilege('public', p.oid, 'EXECUTE') as pub
     from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'catering\\_refund\\_%' order by 1`);
-  eq(fam.map((f) => f.sig).sort(), [...PRIVATE, ...WORKER].sort(), `the refund family is exactly ${PRIVATE.length} private + ${WORKER.length} worker functions`);
-  for (const f of fam) {
+  // [BB-5] at stage 0362 the family is 0359's lists PLUS 0362's own 42 (named catering_refund_notice* and
+  // catering_refund_b2_ready, checked one by one by scripts/sql-harness-0362.mjs); the per-function rules below run on
+  // 0359's lists only.
+  const later = (f) => /^catering_refund_notice/.test(f.sig) || f.sig === "catering_refund_b2_ready()";
+  const laterFam = fam.filter(later);
+  eq(laterFam.length, stage() === "0362" ? 42 : 0, `stage ${stage()}: the later files' functions in the family (${laterFam.length})`);
+  eq(fam.filter((f) => !later(f)).map((f) => f.sig).sort(), [...PRIVATE, ...WORKER].sort(), `the refund family is exactly ${PRIVATE.length} private + ${WORKER.length} worker functions (+ the later files' own)`);
+  for (const f of fam.filter((x) => !later(x))) {
     const worker = WORKER.includes(f.sig);
     check(f.svc === worker, `${f.sig}: service_role ${worker ? "may" : "may NOT"} execute`);
     check(!f.anon && !f.auth && !f.pub, `${f.sig}: anon / authenticated / PUBLIC may not execute`);
@@ -1147,13 +1167,22 @@ await group("gate_b2_b3_in_the_database", async (db) => {
     ["B2 returns a set", "drop function public.catering_refund_b2_ready(); create function public.catering_refund_b2_ready() returns setof boolean language sql stable as $$ select true $$"],
     ["B3 missing", "drop function public.catering_refund_b3_ready()"],
   ];
+  // [A2-13] at stage 0362 the REAL b2_ready is never dropped where another check reads it: each destructive variant
+  // runs in its OWN disposable database (a fresh scene), and the shared database's 0362 definitions must not move.
+  const defs = async (d) => (await rows(d, `select p.proname || '(' || oidvectortypes(p.proargtypes) || ')' as sig, md5(p.prosrc) as h
+    from pg_proc p where p.pronamespace = 'public'::regnamespace and (p.proname like 'catering\\_refund\\_notice%' or p.proname like 'catering\\_refund\\_b%\\_ready') order by 1`))
+    .map((r) => `${r.sig}:${r.h}`);
+  const before = await defs(db);
   for (const [what, sql] of variants) {
-    await db.exec("drop function if exists public.catering_refund_b2_ready(); drop function if exists public.catering_refund_b3_ready();");
-    await withPartsReady(db);
-    await db.exec(sql);
-    eq(await ready(db), false, `${what}: false`);
-    await raises(() => probeOf(db, s), "refunds_not_activated", `${what}: the reserve is refused`);
+    const d = stage() === "0362" ? await fresh() : db;
+    const ss = stage() === "0362" ? await scene(d, { parts: false }) : s;
+    if (stage() !== "0362") await d.exec("drop function if exists public.catering_refund_b2_ready(); drop function if exists public.catering_refund_b3_ready();");
+    await withPartsReady(d);
+    await d.exec(sql);
+    eq(await ready(d), false, `${what}: false${stage() === "0362" ? " (in its own disposable database)" : ""}`);
+    await raises(() => probeOf(d, ss), "refunds_not_activated", `${what}: the reserve is refused`);
   }
+  if (stage() === "0362") eq(await defs(db), before, "stage 0362: the shared database's B2 / B3 definitions are unchanged after every destructive variant");
 });
 
 await group("probe_writes_nothing_and_replays_scoped", async (db) => {
@@ -2249,7 +2278,10 @@ await group("fix_a_bulk_stamp_never_moves_a_stamp_back", async (db) => {
   eq((await stateRow(db, p1.id)).dirty_since, later, "F6 (a read that did not end complete): the later stamp stands");
 });
 
-await group("fix_parts_ready_ignores_a_function_of_another_owner", async (db) => {
+await group("fix_parts_ready_ignores_a_function_of_another_owner", async (db0) => {
+  // About the readiness STAND-INS themselves: at every stage it runs on the 0359-only base (no later file).
+  const db = stage() === "0362" ? await fresh("0359only") : db0;
+  if (stage() === "0362") check(true, "stage 0362: this group runs on the 0359-only base (stand-ins of another owner)");
   // Opus P3-4. F4 runs, and believes, only a readiness function owned by its own owner.
   const ready = async () => (await one(db, "select public.catering_refund_parts_ready() as x")).x;
   await db.exec(`create role stranger;
@@ -2382,7 +2414,7 @@ if (isMainThread) {
   }
   console.log(`0359 harness: ${picked.length} groups, ${total} checks run, ${failed} failed${failedGroups.length ? ` (groups: ${failedGroups.join(", ")})` : ""}`);
   if (failed || picked.length === 0) process.exitCode = 1;
-  else console.log(`PASS 0359: ${total} checks in ${picked.length} groups (PGlite, one fresh database per group, the REAL 0357 -> 0358 -> 0359)`);
+  else console.log(`PASS 0359: ${total} checks in ${picked.length} groups (PGlite, one fresh database per group, the REAL 0357 -> 0358 -> 0359${stage() === "0362" ? " -> 0362, STAGE 0362" : ""})`);
 } else {
   for (const index of workerData.indices) parentPort.postMessage({ index, result: await runGroup(GROUPS[index]) });
 }
