@@ -1,5 +1,6 @@
 -- Migration 0363_catering_refund_sweep_safeupdate
 -- AUTHORED 2026-11-29 (hotfix 0363, CO CC Opus lead, for CC). NOT YET APPLIED -- GATE CC/JUAN: sim first, then prod on Juan's word.
+-- APPLIED TO SIM 2026-11-29 UTC (schema_migrations version 20261129180301, name '0363_catering_refund_sweep_safeupdate')
 -- WHY. In prod (2026-11-29, CATERING_REFUNDS_OBSERVE=1, observation recorded ON) every sweep run failed with
 --   cron.failure `sweep_failed`: the sweep's ONE claim, `catering_refund_sweep_begin` (0359 F13), called through
 --   PostgREST as service_role, raised 21000 "UPDATE requires a WHERE clause". Supabase loads pg-safeupdate for API
