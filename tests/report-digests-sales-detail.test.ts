@@ -809,8 +809,9 @@ describe("digest round 3 polish: busiest hours print; an all-unknown hour or ser
     expect(lineOf(hoursOf(hourRows(12)), "Horas con más ventas", "es")!.text).toMatch(/ \+9$/);
   });
 
-  // P3 sweep 1 (item A): the sales cap is 7, so the fixture's SEVEN unknown lines (the tips · tax line, the ladder's
-  // unallocated refund, ezCater, DoorDash in the platforms and the channel mix, servers) fill it and the hours fold.
+  // P3 sweep 1 (item A): the sales cap is 7, so the fixture's SEVEN unknown lines fill it and the hours fold: the
+  // ladder and voids · refunds (the unallocated refund), tips · tax, ezCater, the platforms and catering vs walk-in
+  // (DoorDash's missing amount), and the servers (failed read).
   it("the cap rule is unchanged (F3: only issues are exempt): with seven higher-priority unknown lines a routine hours line can still fold", () => {
     const raw = dailyRaw({
       tips: [{ business_date: D, tip_cents: 61200, tip_missing: 1 }],
