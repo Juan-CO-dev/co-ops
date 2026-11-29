@@ -387,6 +387,19 @@ describe("the cap: \"and N more\" counts only lines this recipient may see; issu
     expect(more(gm)!.text).not.toContain("Fully loaded");
     expect(more(gm)!.text).not.toContain("Cost by role");
   });
+  // P3 sweep 1 (item A, CC ruling Z2): the sales cap moved to 7; Labor stays 6, proved through the REAL composer
+  // (composeShopSections → composeV2Sections → finishSection with the composer's own cap), never a literal cap.
+  it("through the real composer, the Labor section still prints 6 lines, then ONE 'and N more'", () => {
+    const r = recipient("owner", [], { kind: "gm_shop", shops: [A] }, businessOf("owner"));
+    const f = shopFacts(SHOP_A, { labor: loaded(labor({ weekOvertimeAssessed: true })) }, schedule(fullDay(D), tomorrowDay(D1, 1)));
+    const store = laborStore(hourlyFacts(), roleFacts());
+    const s = composeShopSections(f, "en", BASE, false, r.viewer, r.access, store).find((x) => x.title === serverT("en", "digest.v2.section.labor"))!;
+    const allowed = cutLines(laborSectionWithMoney(c(), f.v2!, store), all).length;
+    expect(allowed).toBeGreaterThan(7); // enough lines that a cap of 7 would print one more
+    expect(s.lines.filter((l) => l.tone === "issue")).toEqual([]);
+    expect(s.lines).toHaveLength(7);
+    expect(more(s)!.label).toBe(`and ${allowed - 6} more`);
+  });
   it("an over-target F1 and F3 always print (issues are not capped); an unknown sorts ahead of routine lines", () => {
     const over = rangeFigures(LAST_FROM, LAST_TO, { hourly_straight_cents: 25_000 * 7 });
     const s = section(all, laborStore(hourlyFacts({ latestFinalDay: overTargetDay(), lastFullWeek: ok(LAST_FROM, LAST_TO, over) }), { kind: "unavailable" }));

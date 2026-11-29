@@ -13,7 +13,7 @@
  *   3. SORT (stable). Issues first, then unknown lines, then `attention` lines (a to-do: an order to ring in,
  *      a late order, someone still on the clock), then routine lines. Inside a tier the composer's order holds.
  *   4. CAP. Issue lines are NEVER capped (plan §2.3). Every other line counts against the cap: at most `cap`
- *      print (5; labor and sales 6) in the sorted order, so an unknown or a to-do is never folded behind a
+ *      print (5; labor 6; sales 7) in the sorted order, so an unknown or a to-do is never folded behind a
  *      routine line; the others fold into ONE "and N more" line that names them and carries the section
  *      link. N counts only lines this recipient may see (the cut already ran).
  *
@@ -29,8 +29,10 @@ import type { DigestCapability } from "@/lib/report-digests-access-shared";
 import type { DigestLine, DigestSection, DigestSectionStatus } from "@/lib/report-digests-compose";
 
 export const SECTION_CAP = 5;
-/** Labor and sales carry one more line. */
+/** Labor carries one more line. */
 export const SECTION_CAP_WIDE = 6;
+/** Sales carries two more: on a healthy day the channel mix prints instead of folding (P3 sweep 1, item A). */
+export const SECTION_CAP_SALES = 7;
 /** Names or items listed inside one line before "+N" (plan §2.6; the house `names()` limit). */
 export const LINE_ITEMS_MAX = 5;
 

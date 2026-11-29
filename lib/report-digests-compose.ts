@@ -623,7 +623,10 @@ export function composeCateringSections(
         groups.push(t("digest.catering.prep_load", { date: formatDateLabel(date, language), items: shown.join(", ") }));
       }
       const text = groups.join(" · ");
-      return total > LINE_ITEMS_MAX ? `${text}, ${t("digest.catering.prep_more", { n: total - LINE_ITEMS_MAX })}` : text;
+      // An order with MORE THAN ONE prep date (named or not) sets the "+N" apart with " · ", so it never reads as
+      // the last date's (P3 sweep 1, item C). A single-date order keeps ", +N" byte for byte.
+      const sep = dated.length > 1 ? " · " : ", ";
+      return total > LINE_ITEMS_MAX ? `${text}${sep}${t("digest.catering.prep_more", { n: total - LINE_ITEMS_MAX })}` : text;
     };
     // Published staffing (digests round 3, PR 2). Every line `needs: "published_staffing"` (the builders set it);
     // nothing here asks who the recipient is. A shop with no entry (or no `schedule` at all) gets no line of any kind.

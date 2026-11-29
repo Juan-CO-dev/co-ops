@@ -728,7 +728,24 @@ describe("7-8 [R8] [S9] 2xx answers that do not match; a lost answer after a rea
     const o = await order(c, [10_000, 20_000]);
     const [dep, bal] = o.pays as [KitPayment, KitPayment];
     c.bendPost = bend;
+    // P3 sweep 1 (item E), fixture only. Stripe's `created` is the arm's own second (`floor(arm)`, armOffsetSec 0), so
+    // an arm that falls EXACTLY on a whole second (about 1 run in 1000) gives created == arm, and the CORRECT T1 rule
+    // (created >= arm) binds the row in the post-POST reread (lib/catering/refunds.ts:551). On such an arm the fixture
+    // moves it 3 ms LATER, under the client's mutex, before the fake makes the refund: `created` stays the arm's own
+    // second and is before the arm, as on every other run, so T1 is reached and correctly does not bind.
+    c.onStripe = async (call) => {
+      if (call.method !== "POST" || call.path !== "/v1/refunds") return;
+      const id = new URLSearchParams(call.body ?? "").get("metadata[refund_request_id]") ?? "";
+      await owned(c.db, async () => {
+        const at = await armedEpoch(c.db, id);
+        if (at !== null && at % 1 === 0) await kit.backdate(c.db, "catering_refund_requests", "create_armed_at", id, "-3 milliseconds");
+      });
+    };
     const rows = pressed(await press(c, o.quote, body(30_000, 30_000)));
+    const armed = (await armedEpoch(c.db, rows[0]!.requestId))!;
+    expect(armed % 1, "the arm did not fall on a whole second").not.toBe(0);
+    const refund = c.stripe.world.refunds.find((x) => x.metadata.refund_request_id === rows[0]!.requestId)!;
+    expect(refund.created, "Stripe's created is the arm's own whole second").toBe(Math.floor(armed));
     expect(rows.map((r) => [r.paymentId, r.outcome, r.posted, r.cause])).toEqual([
       [bal.id, "answer_mismatch", true, null],
       [dep.id, "never_sent", false, "stopped"],

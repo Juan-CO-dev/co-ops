@@ -21,7 +21,7 @@ import {
   type Envelope,
   type ShopDayFacts,
 } from "@/lib/report-digests-compose";
-import { capItems, digestCounts, finishIntro, finishSection, finishSections, lineCounts, prioritize, SECTION_CAP_WIDE, type FinishCtx, type SectionDraft } from "@/lib/report-digests-layout-shared";
+import { capItems, digestCounts, finishIntro, finishSection, finishSections, lineCounts, prioritize, SECTION_CAP_SALES, SECTION_CAP_WIDE, type FinishCtx, type SectionDraft } from "@/lib/report-digests-layout-shared";
 import { digestAccessFor, digestCan } from "@/lib/report-digests-access-shared";
 import type { LinkViewer } from "@/lib/report-digests-links";
 import { translator } from "@/lib/report-digests-v2-compose";
@@ -89,9 +89,17 @@ describe("cut → count → cap", () => {
     expect(s.status).toMatchObject({ tone: "ok", text: "All good" });
   });
 
-  it("the wide cap (sales, labor) is 6", () => {
+  it("the labor cap (the wide cap) is 6", () => {
+    expect(SECTION_CAP_WIDE).toBe(6);
     const s = finishSection(draft(Array.from({ length: 8 }, (_, i) => plain(`P${i}`)), SECTION_CAP_WIDE), NOBODY)!;
     expect(s.lines.map((l) => l.label)).toEqual(["P0", "P1", "P2", "P3", "P4", "P5", "and 2 more"]);
+  });
+
+  it("P3 sweep 1 (item A): the sales cap is 7", () => {
+    expect(SECTION_CAP_SALES).toBe(7);
+    const s = finishSection(draft(Array.from({ length: 8 }, (_, i) => plain(`P${i}`)), SECTION_CAP_SALES), NOBODY)!;
+    expect(s.lines.map((l) => l.label)).toEqual(["P0", "P1", "P2", "P3", "P4", "P5", "P6", "and 1 more"]);
+    expect(s.lines.at(-1)).toMatchObject({ text: "P7" });
   });
 
   it("'and N more' counts only permitted lines: a gated plain line is neither printed nor counted", () => {
