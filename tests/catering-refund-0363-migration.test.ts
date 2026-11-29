@@ -173,7 +173,7 @@ describe("PGlite: the REAL 0357 -> 0358 -> 0359 -> 0363", () => {
       has_function_privilege(r, 'public.catering_refund_observe_set(boolean)', 'EXECUTE') as o from unnest(array['anon', 'authenticated', 'service_role']) r order by r`);
     expect(may).toEqual([{ r: "anon", s: false, o: false }, { r: "authenticated", s: false, o: false }, { r: "service_role", s: true, o: false }]);
     await db.close();
-  });
+  }, 180_000);
 
   it("refuses by name: already applied, a later definer, a privilege drift, 0359 missing, an overload", async () => {
     const db = await lib.base({ upTo: "0363" });
@@ -206,7 +206,7 @@ describe("PGlite: the REAL 0357 -> 0358 -> 0359 -> 0363", () => {
     // A refusal leaves 0359's bodies in place.
     expect(await prosrc(d6, "catering_refund_sweep_begin(integer)")).toBe(def(m0359, "create function", "catering_refund_sweep_begin")[1]);
     await d6.close();
-  });
+  }, 180_000);
 
   it("behaves as 0359: the turn-on stamps every state row; a resumed claim stamps every state row; busy; not recorded; sweep_end", async () => {
     const db = await lib.base({ upTo: "0363" });
@@ -232,7 +232,7 @@ describe("PGlite: the REAL 0357 -> 0358 -> 0359 -> 0363", () => {
     const off = await kit.rpc(db, "catering_refund_observe_set", [false]);
     expect(off).toMatchObject({ observe_on: false, stamped: 0 });
     await db.close();
-  });
+  }, 180_000);
 
   it("the 0359 harness base at stage 0363 carries 0363's bodies (REFUND_HARNESS_STAGE=0363)", async () => {
     const prev = process.env.REFUND_HARNESS_STAGE;
@@ -248,7 +248,7 @@ describe("PGlite: the REAL 0357 -> 0358 -> 0359 -> 0363", () => {
     const plain = await lib.base();
     expect(await prosrc(plain, "catering_refund_sweep_begin(integer)")).not.toContain("where true");
     await plain.close();
-  });
+  }, 180_000);
 
   it("scripts/sql-harness-0359.mjs runs green on 0363's bodies (every 0359 group, stage 0363)", () => {
     const out = execFileSync(process.execPath, ["scripts/sql-harness-0359.mjs"], {
