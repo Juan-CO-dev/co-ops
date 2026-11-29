@@ -290,12 +290,13 @@ await group("install_shape", async (db) => {
       has_function_privilege('service_role', p.oid, 'EXECUTE') as svc, has_function_privilege('anon', p.oid, 'EXECUTE') as anon,
       has_function_privilege('authenticated', p.oid, 'EXECUTE') as auth, has_function_privilege('public', p.oid, 'EXECUTE') as pub
     from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'catering\\_refund\\_%' order by 1`);
-  // [BB-5] at stage 0362 the family is 0359's lists PLUS 0362's own 42 (named catering_refund_notice* and
+  // [BB-5] at stage 0362 the family is 0359's lists PLUS 0362's own 43 (named catering_refund_notice* and
   // catering_refund_b2_ready, checked one by one by scripts/sql-harness-0362.mjs); the per-function rules below run on
   // 0359's lists only.
   const later = (f) => /^catering_refund_notice/.test(f.sig) || f.sig === "catering_refund_b2_ready()";
   const laterFam = fam.filter(later);
-  eq(laterFam.length, stage() === "0362" ? 42 : 0, `stage ${stage()}: the later files' functions in the family (${laterFam.length})`);
+  // 0362's 43 (the fix round added the baseline batch constant, FX-12)
+  eq(laterFam.length, stage() === "0362" ? 43 : 0, `stage ${stage()}: the later files' functions in the family (${laterFam.length})`);
   eq(fam.filter((f) => !later(f)).map((f) => f.sig).sort(), [...PRIVATE, ...WORKER].sort(), `the refund family is exactly ${PRIVATE.length} private + ${WORKER.length} worker functions (+ the later files' own)`);
   for (const f of fam.filter((x) => !later(x))) {
     const worker = WORKER.includes(f.sig);

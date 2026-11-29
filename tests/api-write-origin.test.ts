@@ -249,7 +249,7 @@ it.each(['app/api/landing/ad-code/route.ts', 'app/api/landing/events/route.ts', 
 // GET-only cron endpoints are not mutation-method exemptions. Their external callers
 // authenticate with secrets, and adding a POST still changes the exact export inventory.
 const cronGet = [
-  'app/api/cron/catering-inbox-delivery/route.ts', 'app/api/cron/catering-refund-sweep/route.ts', 'app/api/cron/digest-tick/route.ts', 'app/api/cron/job-watch/route.ts', 'app/api/cron/meta-leads/route.ts', 'app/api/cron/parse-receipts/route.ts',
+  'app/api/cron/catering-inbox-delivery/route.ts', 'app/api/cron/catering-refund-notices/route.ts', 'app/api/cron/catering-refund-sweep/route.ts', 'app/api/cron/digest-tick/route.ts', 'app/api/cron/job-watch/route.ts', 'app/api/cron/meta-leads/route.ts', 'app/api/cron/parse-receipts/route.ts',
   'app/api/cron/prune-sessions/route.ts', 'app/api/cron/schedule-draft/route.ts', 'app/api/cron/sevenshifts-sync/route.ts',
   'app/api/cron/toast-catering-scan/route.ts', 'app/api/cron/toast-sales-pull/route.ts', 'app/api/cron/toast-sales-today/route.ts',
 ];

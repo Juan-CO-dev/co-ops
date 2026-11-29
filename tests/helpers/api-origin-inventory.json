@@ -52,6 +52,7 @@
   "app/api/checklist/instances/route.ts": "GET POST",
   "app/api/checklist/submissions/route.ts": "POST",
   "app/api/cron/catering-inbox-delivery/route.ts": "GET",
+  "app/api/cron/catering-refund-notices/route.ts": "GET",
   "app/api/cron/catering-refund-sweep/route.ts": "GET",
   "app/api/cron/demand-signals/route.ts": "GET",
   "app/api/cron/digest-tick/route.ts": "GET",

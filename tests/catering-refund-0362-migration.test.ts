@@ -211,6 +211,6 @@ describe("executable proofs (PGlite)", () => {
     expect(out).not.toMatch(/^FAIL /m);
     expect(out).toMatch(/^PASS 0359: \d+ checks in 89 groups .*STAGE 0362\)$/m);
     expect(out).toMatch(/^ok   gate_b2_b3_in_the_database :: stage 0362: the shared database's B2 \/ B3 definitions are unchanged/m);
-    expect(out).toMatch(/^ok   install_shape :: stage 0362: the later files' functions in the family \(42\)/m);
+    expect(out).toMatch(/^ok   install_shape :: stage 0362: the later files' functions in the family \(43\)/m);
   }, 1_600_000);
 });
