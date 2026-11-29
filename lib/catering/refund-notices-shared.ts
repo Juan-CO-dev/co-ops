@@ -44,9 +44,11 @@ export const REFUND_NOTICE_REASONS = {
   suppressed: ["email_off", "allowlist_closed", "not_allowlisted", "portal_allowlist", "staff_email_off", "no_payer", "payer_mismatch",
     "shop_mismatch", "no_live_revision", "no_address", "customer_inactive", "recipient_changed", "refund_changed", "payment_ineligible",
     "recipient_unauthorized", "currency_unsupported"],
-  withheld: ["refund_failed", "refund_canceled"],
-  /** [FX-2] a staff row whose address another delivery of the SAME occurrence already froze (otherwise no reason). */
-  obsolete: ["duplicate_destination"],
+  /** [GG5] `failure_notified`: staff were told the refund failed, so a later recovery never emails the customer. */
+  withheld: ["refund_failed", "refund_canceled", "failure_notified"],
+  /** [FX-2] a staff row whose address another delivery of the SAME occurrence already froze; [GG4] a reversal notice
+   *  whose refund was back to `succeeded` when it went obsolete (otherwise no reason). */
+  obsolete: ["duplicate_destination", "recovered"],
   timeout: ["evaluation_timeout", "held_too_long"],
   delivery_unknown: ["cutoff_reached", "withdrawn_after_attempt", "provider_context_changed", "envelope_changed", "key_conflict"],
 } as const;
@@ -113,7 +115,7 @@ export function refundNoticeTells(state: string, reason: string | null): boolean
  */
 export const REFUND_NOTICE_REASON_GROUPS = [
   "sent", "not_on", "who", "changed", "refund_failed", "refund_canceled", "not_shown", "nobody", "checked_in_time",
-  "too_late", "refused", "maybe_sent", "unauthorized", "currency", "duplicate",
+  "too_late", "refused", "maybe_sent", "unauthorized", "currency", "duplicate", "failure_notified",
 ] as const;
 export type RefundNoticeReasonGroup = (typeof REFUND_NOTICE_REASON_GROUPS)[number];
 export function refundNoticeReasonGroup(state: string, reason: string | null): RefundNoticeReasonGroup | null {
@@ -125,7 +127,7 @@ export function refundNoticeReasonGroup(state: string, reason: string | null): R
     if (reason === "currency_unsupported") return "currency";
     return "who";
   }
-  if (state === "withheld") return reason === "refund_canceled" ? "refund_canceled" : "refund_failed";
+  if (state === "withheld") return reason === "refund_canceled" ? "refund_canceled" : reason === "failure_notified" ? "failure_notified" : "refund_failed";
   if (state === "obsolete") return reason === "duplicate_destination" ? "duplicate" : "not_shown";
   if (state === "no_recipient") return "nobody";
   if (state === "timeout") return "checked_in_time";
@@ -145,8 +147,9 @@ export type RefundCustomerGate = "open" | "allowlist_closed" | "not_allowlisted"
  */
 export function refundNoticeDelivery(input: { allowlist: string | undefined; portalAllowlist: string | undefined; email: string | null }): RefundCustomerGate {
   try {
-    const list = input.allowlist?.trim() ?? "";
-    if (list === "" || !input.email) return "allowlist_closed";
+    // [GG7] never trim the LIST with JS (a trailing newline would vanish before the entry check the SQL would refuse)
+    const list = input.allowlist ?? "";
+    if (trimSpaces(list) === "" || !input.email) return "allowlist_closed";
     if (!refundAllowlistValid(list)) return "allowlist_closed";
     if (!allowlistMatches(list, input.email)) return "not_allowlisted";
     if (!allowlistMatches(input.portalAllowlist, input.email)) return "portal_allowlist";
@@ -156,13 +159,33 @@ export function refundNoticeDelivery(input: { allowlist: string | undefined; por
   }
 }
 /**
- * [FX-8] EVERY entry of the refund allowlist is `*` or an address (empty pieces between commas are ignored); any other
- * token makes the whole list malformed, and a malformed list is `allowlist_closed`, never open (a valid matching entry
- * beside a malformed one does not open the gate).
+ * [FX-8] [GG7] EVERY entry of the refund allowlist is `*` or an address the SQL would accept (`refundNoticeAddress`, the
+ * exact twin of 0362's validator); empty pieces between commas (spaces only) are ignored; any other token makes the
+ * whole list malformed, and a malformed list is `allowlist_closed`, never open (a valid matching entry beside a
+ * malformed one does not open the gate).
  */
 export function refundAllowlistValid(list: string): boolean {
-  const entries = list.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x !== "");
-  return entries.length > 0 && entries.every((x) => x === "*" || (x.length <= 254 && ADDRESS.test(x)));
+  const entries = list.split(",").map(trimSpaces).filter((x) => x !== "");
+  return entries.length > 0 && entries.every((x) => x === "*" || refundNoticeAddressValid(x));
+}
+
+/** `btrim(x)`: Postgres trims SPACES only (a tab or a newline stays, and the class below refuses it). */
+const trimSpaces = (x: string): string => x.replace(/^ +| +$/g, "");
+/**
+ * 0362's pattern `^C+@C+\.C+$` with C = `[^[:space:][:cntrl:]@<>,;"()]`, where `[:space:]` / `[:cntrl:]` are EXACTLY the
+ * code points the harness database (PGlite, the real 0362) classifies so: U+0001-U+0020, U+007F-U+009F, U+2000-U+2006,
+ * U+2008-U+200A, U+2028-U+2029, U+205F, U+3000 (the census test re-derives this from every code point; U+0000 cannot
+ * reach Postgres text and is refused too).
+ */
+const SQL_ADDRESS = /^[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+@[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+\.[^\x00-\x20\x7f-\x9f\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000@<>,;"()]+$/;
+/**
+ * [GG7] The TS twin of 0362 `catering_refund_notice_address(x) is not null`: `btrim` (spaces only), the pattern, at most
+ * 254 characters (code points; `lower` maps one code point to one and never adds a refused one, so it cannot change the
+ * answer). One table test feeds the same tokens to both and asserts identical answers.
+ */
+export function refundNoticeAddressValid(raw: string | null | undefined): boolean {
+  const v = trimSpaces(raw ?? "");
+  return SQL_ADDRESS.test(v) && [...v].length <= 254;
 }
 export type RefundStaffGate = "open" | "staff_email_off";
 export function refundStaffDelivery(input: { staffSwitch: string | undefined }): RefundStaffGate {

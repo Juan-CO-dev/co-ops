@@ -455,7 +455,7 @@ Part B3 (the digest, 0363) is a separate PR after this one.
 | Database | 0362 installed and intact | missing: 503 `notices_unavailable`; drifted: `install_drift`, nothing sent |
 | **Operator record (THE AUTHORITY)** | `select public.catering_refund_notices_set(true);` (owner only, CC) | nothing is decided or sent; every send attempt answers `notices_off` |
 | House delivery switch | `report_settings.digest_delivery_mode` = `live` (read in the SAME statement that creates each email row, and again before every send) | an email row born while it reads anything else (`off`, `preview`, missing, not a string) is `suppressed` / `email_off` for good |
-| Customer allowlist | `CATERING_REFUND_EMAIL_ALLOWLIST` (unset or empty = closed; `*` = everyone; a list = exactly those), then `PORTAL_MAGIC_LINK_ALLOWLIST` | the receipt is `suppressed` with the first closed reason |
+| Customer allowlist | `CATERING_REFUND_EMAIL_ALLOWLIST` (unset or empty = closed; `*` = everyone; a list = exactly those; every entry is `*` or an address the database itself would accept, so one malformed entry, a tab, a line break or any other control character inside an entry closes the whole list), then `PORTAL_MAGIC_LINK_ALLOWLIST` | the receipt is `suppressed` with the first closed reason |
 | Staff switch | `CATERING_REFUND_STAFF_EMAIL=1` | staff notices `suppressed` / `staff_email_off` |
 | Reply-to (Juan Q2) | `CATERING_REFUND_REPLY_TO` (ONE address for both shops) | no reply-to header; the receipt is still sent and ends "Questions? Contact <shop>." |
 
@@ -489,7 +489,9 @@ cancel and no transport change: a send that was admitted just before OFF can sti
 hold, an undecided row at 72 hours, a "may have been sent" row at 23 hours: each ends at its fixed instant, with no
 email and no Stripe call). An answer from a send that had started before OFF is still recorded. The "Tell the
 customer" staff item of a receipt that ended while OFF is raised at the first pass after ON (while ON, it is raised in
-the SAME pass that ended the receipt). The inventory counts the "may have been sent" rows while OFF, and keeps a running
+the SAME pass that ended the receipt). When a receipt ends because the customer or their address changed, its staff item
+is recorded in the same step that ends it, so an OFF recorded in between never loses it: it waits and is sent at the
+next ON. The inventory counts the "may have been sent" rows while OFF, and keeps a running
 count, by state and reason, of every row the dated ends settled while OFF or paused ("Settled while refund email was OFF
 or paused"). With `CATERING_REFUNDS_OBSERVE` unset the cron runs the same dated ends only.
 
@@ -503,13 +505,16 @@ notices are OFF (it is baseline at the next ON), and is emailed normally if it i
 was briefly "needs action" or "pending" and came back to "succeeded" between two B2 passes may go unseen, and then
 the customer's receipt stays true.** **A non-succeeded status that is back to succeeded before its staff notice is sent
 is not mailed (the receipt was true); it is counted on the inventory** ("Staff notices not sent because the refund was
-back to succeeded"). B2 records the status it saw for every refund (in the same sweep pass that mirrored it, newest
+back to succeeded"), from the reason recorded on the notice at the moment it was dropped, so two quick statuses in a row
+("needs action", then "processing", then succeeded) count as two. B2 records the status it saw for every refund (in the same sweep pass that mirrored it, newest
 first) and compares the next status with that one, never a timestamp. Stripe's documents do not say that a `failed` or
 `canceled` refund never changes again (UNVERIFIED, section B2.11): any later sighting of a status other than
 `succeeded` after a receipt was decided raises the staff notice anyway. **And the other way:** a refund whose receipt
 was withheld (it failed or was canceled first), or whose failure notice was sent, and that B2 later sees `succeeded`,
 raises a staff notice "Refund now succeeded" ("We did not email the customer that it succeeded."). The customer is never
-emailed about it (Juan Q1).
+emailed about it (Juan Q1): if the failure notice went out while the customer's receipt was still waiting to be decided,
+that receipt is closed in the same step that raises the "now succeeded" notice ("staff were told this refund failed"), so
+it can never be sent later.
 
 ### B2.6 What each email says and to whom
 
@@ -583,7 +588,9 @@ the panel and B2 in that deployment only; record OFF first. Nothing to drain.
 - A reservation made just before OFF can still be sent (section B2.4).
 - A transient "needs action" / "pending" that went back to "succeeded" between two B2 passes is not noticed (B2.5).
 - After OFF, a send already started can still finish (or fail) for up to 120 seconds.
-- A customer whose address or payer changes after the receipt was decided gets no receipt; staff are told at once.
+- A customer whose address or payer changes after the receipt was decided gets no receipt; staff are told at once (the
+  staff item is recorded in the same step that ends the receipt; if the change appears only at that very instant, the
+  receipt waits one pass and is ended, with its staff item, on the next).
 - `catering_refund_notices_installed()` checks every B2 function's body except its own (a self-check cannot pin
   itself) and the reserved switch's (the one Juan may flip).
 - An OFF / ON blip baselines what exists at the ON instant: a refund first seen before the blip that was still waiting

@@ -39,16 +39,21 @@
 --   deliverable (`first_success_seen_at` set): BB1's re-check ("any later sighting of a non-succeeded status after a
 --   decided receipt raises the staff notice regardless"). [FX-5] A sighting of `succeeded` for a refund whose receipt
 --   is `withheld`, or whose failure notice was sent, raises a staff notice too ("now succeeded"; never a customer email,
---   Juan Q1). THE NARROWED GUARANTEE [BB1] [FX-4]: B2 notifies on every status change it OBSERVES, plus every refund that
+--   Juan Q1); [GG5] the statement that raises it ends any still-unattempted receipt of that refund (`withheld` /
+--   `failure_notified`), so recovery stays staff-only. THE NARROWED GUARANTEE [BB1] [FX-4]: B2 notifies on every status change it OBSERVES, plus every refund that
 --   ends failed or canceled; a transient requires_action / pending that returned to succeeded between two B2 passes may
 --   be unseen (the customer's receipt stays true); a non-succeeded status that is back to succeeded before its staff
---   notice is sent is not mailed (the receipt was true); it is counted on the inventory.
+--   notice is sent is not mailed (the receipt was true); it is counted on the inventory [GG4: from the reason
+--   `recovered`, recorded on the delivery at the moment it goes obsolete].
 -- PAYER [BB3]: `held` (AA4's "held with a staff item") is the terminal `suppressed` / `recipient_changed`; its staff
---   item (`staff_tell_customer`) is raised AT ONCE: in the SAME pass, by `_end`'s tells fan-out [FX-6].
+--   item (`staff_tell_customer`) is raised AT ONCE: in the SAME transaction as that terminal, by `_begin_io` [GG6] (an
+--   OFF committed before `_end` cannot lose it); `_end`'s tells fan-out covers the other YES terminals [FX-6].
 -- CURRENCY [FX-3]: a customer receipt is sent only in `usd`; any other currency is withheld at decide and again at
 --   begin_io (terminal `suppressed` / `currency_unsupported`, a YES row of 2.3b: staff tell the customer).
--- STAFF MAILBOX [FX-2]: one occurrence reaches one normalized mailbox once: staff `_decide` refuses to freeze an address
---   another delivery of the SAME occurrence already froze (`obsolete` / `duplicate_destination`), under the payment lock. Payer change = the frozen payer id AND the frozen address
+-- STAFF MAILBOX [FX-2] [GG3]: one occurrence reaches one normalized mailbox once: staff `_decide` FIRST refuses to freeze
+--   an address another delivery of the SAME occurrence already froze (`obsolete` / `duplicate_destination`, whatever the
+--   switches say), under the payment lock. [GG8] An address is written only by the UPDATE that freezes the decision.
+-- PAYER CHANGE = the frozen payer id AND the frozen address
 --   fingerprint, both carried from `_begin` into `_decide` and re-checked at every `_begin_io`.
 -- DELIVERY MODE [BB4]: report_settings is key / value jsonb (0220:195-211). The mode is `value #>> '{}'` of key
 --   `digest_delivery_mode` when it is a JSON string; `live` / `off` as read; anything else, a missing row or a
@@ -60,8 +65,12 @@
 --   _observe / _begin / _end / catering_refund_notices_set. Then, by path:
 --     fan-out (scan, observe, set): explicit FOR KEY SHARE on every users row, then every payment row its inserts
 --       reference, each in ONE statement in ascending id, BEFORE the first insert (the FK checks find them held);
+--     notices_set(true) [GG1]: the WHOLE baseline payment set FOR KEY SHARE in ONE ascending statement BEFORE its first
+--       batch; every batch is held to that set (a batch's own payment lock then waits for nothing);
 --     _decide / _begin_io / _settle: ONE payment row FOR NO KEY UPDATE, then the notice row FOR UPDATE [BB6: the
 --       receipt's settle, the reversal sentence and the status wording are decided under that ONE payment lock];
+--       _begin_io [GG6], when its pre-check sees a receipt's payer moved: the tell's users rows FOR KEY SHARE (ONE
+--       ascending statement) BEFORE that payment row, then its inserts after the terminal UPDATE;
 --     _end: the tells fan-out [FX-6] (users, then payments, FOR KEY SHARE as above, before its inserts), then the row
 --       leases released; no other users or payment lock.
 --   No B2 path takes a lock on a B1 state / mirror / request row (MVCC reads only), and none takes a users or payment
@@ -342,8 +351,8 @@ create table public.catering_refund_notices (
     when 'suppressed' then reason in ('email_off', 'allowlist_closed', 'not_allowlisted', 'portal_allowlist', 'staff_email_off',
       'no_payer', 'payer_mismatch', 'shop_mismatch', 'no_live_revision', 'no_address', 'customer_inactive',
       'recipient_changed', 'refund_changed', 'payment_ineligible', 'recipient_unauthorized', 'currency_unsupported')
-    when 'withheld' then reason in ('refund_failed', 'refund_canceled')
-    when 'obsolete' then reason is null or reason = 'duplicate_destination'
+    when 'withheld' then reason in ('refund_failed', 'refund_canceled', 'failure_notified')
+    when 'obsolete' then reason is null or reason in ('duplicate_destination', 'recovered')
     when 'timeout' then reason in ('evaluation_timeout', 'held_too_long')
     when 'delivery_unknown' then reason in ('cutoff_reached', 'withdrawn_after_attempt', 'provider_context_changed',
       'envelope_changed', 'key_conflict')
@@ -657,9 +666,16 @@ $$;
 --                     was already attempted keeps its changed status unrecorded, so the next live pass notifies [O3-5];
 --          'tells'    ONLY the tells (step 4), for `_end`: a receipt that reached a YES terminal in a pass has its staff
 --                     item in that SAME pass [FX-6] [BB3].
+-- p_pays [GG1]: 'set' ONLY, and required there: the baseline payment set notices_set(true) locked FOR KEY SHARE, in
+--   ascending id, BEFORE its first batch. A 'set' batch considers ONLY candidates on those payments (the sightings, the
+--   overflow and the scan kinds alike), so it never locks a payment out of order; a payment that appears while the
+--   statement runs is left to the next live pass. Any other mode refuses a set.
 -- Locks: FOR KEY SHARE on every users row, then every payment row, its inserts reference, each in ONE ordered
 -- statement, BEFORE the first insert [AA3]. The delivery mode is read in the SAME statement as each delivery INSERT [AA5].
-create function public.catering_refund_notice_fanout(p_mode text, p_limit integer) returns jsonb
+-- [GG5] the statement that inserts a RECOVERY staff_reversal (a `succeeded` sighting after a sent failure notice or a
+--   withheld receipt) also ends every still-unattempted receipt of that refund: `withheld` / `failure_notified` (step
+--   F1). Staff were told the refund failed; the customer is never emailed about it afterwards (Juan Q1).
+create function public.catering_refund_notice_fanout(p_mode text, p_limit integer, p_pays uuid[]) returns jsonb
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare
   v_now timestamptz := clock_timestamp();
@@ -677,8 +693,10 @@ declare
   v_ins jsonb;
   v_occ bigint := 0;
   v_del bigint := 0;
+  v_notified bigint := 0;
 begin
   if p_mode is null or p_mode not in ('observe', 'scan', 'set', 'tells') then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+  if v_set is distinct from (p_pays is not null) then raise exception 'invalid_request' using errcode = 'P0001'; end if;  -- [GG1]
   select c.on_since into v_on from public.catering_refund_notice_control c where c.id;
 
   -- 1. Sightings [BB2]: a mirror row B2 never saw, or whose status differs from the last one B2 observed.
@@ -696,6 +714,8 @@ begin
       from public.catering_refund_observed m
       left join last l on l.refund_id = m.refund_id
      where (l.refund_id is null or l.observed_status is distinct from m.status)
+       -- [GG1] a baseline batch: only the payments the turn-on locked before its first batch
+       and (not v_set or m.payment_id in (select unnest(p_pays)))
        -- [O3-5] at the turn-on a changed status of a refund whose receipt was ATTEMPTED is never baselined away
        and not (v_set and l.refund_id is not null and exists (
              select 1 from public.catering_refund_notices d
@@ -757,7 +777,10 @@ begin
     -- [FX-5] a later `succeeded` of a refund whose receipt was withheld or whose failure notice was sent (staff only)
     select jsonb_build_object('kind', 'staff_reversal', 'key', s ->> 'refund_id' || '@' || (s ->> 'seq'),
              'decision', s ->> 'decision', 'refund_id', s ->> 'refund_id', 'payment_id', s ->> 'payment_id',
-             'shop', s ->> 'shop', 'claim', s ->> 'claim', 'seq', (s ->> 'seq')::int, 'status', s -> 'status', 'trigger_at', v_now)
+             'shop', s ->> 'shop', 'claim', s ->> 'claim', 'seq', (s ->> 'seq')::int, 'status', s -> 'status', 'trigger_at', v_now,
+             -- [GG5] a RECOVERY item: its insert also ends the refund's unattempted receipt (failure_notified)
+             'recovery', (s ->> 'status') = 'succeeded' and not (s ->> 'first')::boolean
+                         and ((s ->> 'receipt_withheld')::boolean or (s ->> 'failure_sent')::boolean))
       from jsonb_array_elements(v_sight) s
      where public.catering_refund_notice_status_class(s ->> 'status') = 'final_failure'
         or ((s ->> 'status') is distinct from 'succeeded' and (s ->> 'decided_receipt')::boolean)
@@ -780,6 +803,7 @@ begin
         cross join lateral public.catering_refund_claims(m.payment_id) c
         left join public.catering_refund_requests r on r.id = m.meta_request_id and r.payment_id = m.payment_id
        where c.refund_id = m.refund_id
+         and (not v_set or m.payment_id in (select unnest(p_pays)))  -- [GG1]
          and exists (select 1 from public.catering_refund_notice_occurrences s where s.kind = 'refund_sighting' and s.refund_id = m.refund_id)
          and (c.kind in ('duplicate', 'released')
               or (c.kind in ('mismatch', 'ambiguous', 'unarmed', 'foreign', 'candidate')
@@ -813,7 +837,8 @@ begin
           select r.id, r.payment_id, r.location_id, 'staff_attached', r.resolved_at
             from public.catering_refund_requests r
            where r.status = 'submitted' and r.resolved_by is not null and r.resolved_at is not null) y
-       where not exists (select 1 from public.catering_refund_notice_occurrences o
+       where (not v_set or y.payment_id in (select unnest(p_pays)))  -- [GG1]
+         and not exists (select 1 from public.catering_refund_notice_occurrences o
                           where o.kind = y.kind and o.occurrence_key = y.id::text)) x;
   end if;
 
@@ -871,6 +896,10 @@ begin
     from jsonb_array_elements(v_cand) c, jsonb_array_elements(c -> 'recipients') r where r ->> 'user_id' is not null;
   select array_agg(distinct (c ->> 'payment_id')::uuid order by (c ->> 'payment_id')::uuid) into v_pays
     from jsonb_array_elements(v_cand) c;
+  -- [GG1] a baseline batch locks nothing the turn-on did not lock before its first batch (no live recipient exists there)
+  if v_set and (v_users is not null or exists (select unnest(v_pays) except select unnest(p_pays))) then
+    raise exception 'notice_baseline_out_of_order' using errcode = 'P0001';
+  end if;
   if v_users is not null then
     perform 1 from public.users u where u.id = any(v_users) order by u.id for key share;
   end if;
@@ -878,11 +907,14 @@ begin
     perform 1 from public.catering_payments p where p.id = any(v_pays) order by p.id for key share;
   end if;
 
-  -- The occurrences (once: the UNIQUE key decides).
+  -- The occurrences (once: the UNIQUE key decides). [GG5] In the SAME statement, a recovery staff_reversal it inserts
+  -- ends its refund's still-unattempted receipt (F1: withheld / failure_notified): it can never schedule afterwards.
+  perform set_config('co_ops.refund_notice_step', 'F1', true);
   with x as (
     select c ->> 'kind' as kind, c ->> 'key' as okey, c ->> 'decision' as decision, c ->> 'refund_id' as refund_id,
            (c ->> 'request_id')::uuid as request_id, (c ->> 'payment_id')::uuid as payment_id, (c ->> 'shop')::uuid as shop,
-           c ->> 'claim' as claim, (c ->> 'seq')::int as seq, c ->> 'status' as status, (c ->> 'trigger_at')::timestamptz as trigger_at
+           c ->> 'claim' as claim, (c ->> 'seq')::int as seq, c ->> 'status' as status, (c ->> 'trigger_at')::timestamptz as trigger_at,
+           coalesce((c ->> 'recovery')::boolean, false) as recovery
       from jsonb_array_elements(v_cand) c),
   ins as (
     insert into public.catering_refund_notice_occurrences (kind, occurrence_key, decision, refund_id, request_id, payment_id,
@@ -891,9 +923,19 @@ begin
            case when x.kind in ('refund_sighting', 'staff_reversal') then v_now end, x.trigger_at
       from x order by x.kind, x.okey
     on conflict (kind, occurrence_key) do nothing
-    returning id, kind, occurrence_key, decision)
-  select coalesce(jsonb_agg(jsonb_build_object('id', ins.id, 'kind', ins.kind, 'key', ins.occurrence_key, 'decision', ins.decision)), '[]'::jsonb)
-    into v_ins from ins;
+    returning id, kind, occurrence_key, decision, refund_id),
+  notified as (
+    update public.catering_refund_notices d
+       set state = 'withheld', reason = 'failure_notified', settled_at = v_now
+      from ins join x on x.kind = ins.kind and x.okey = ins.occurrence_key
+     where ins.kind = 'staff_reversal' and x.recovery
+       and d.refund_id = ins.refund_id and d.kind = 'customer_receipt' and d.attempts = 0
+       and d.state in ('new', 'held', 'scheduled', 'deferred')
+    returning d.id)
+  select coalesce(jsonb_agg(jsonb_build_object('id', ins.id, 'kind', ins.kind, 'key', ins.occurrence_key, 'decision', ins.decision)), '[]'::jsonb),
+         (select count(*) from notified)
+    into v_ins, v_notified from ins;
+  perform set_config('co_ops.refund_notice_step', '', true);
   v_occ := jsonb_array_length(v_ins);
 
   -- The deliveries of every inserted LIVE mailed occurrence, born with the delivery mode read IN THIS STATEMENT:
@@ -923,7 +965,8 @@ begin
     'baseline', (select count(*) from jsonb_array_elements(v_ins) i where i ->> 'decision' = 'baseline' and i ->> 'kind' <> 'refund_sighting'),
     'by_kind', coalesce((select jsonb_object_agg(k.kind, k.n) from (
                  select i ->> 'kind' as kind, count(*) as n from jsonb_array_elements(v_ins) i group by 1) k), '{}'::jsonb),
-    'deliveries', v_del);
+    'deliveries', v_del,
+    'failure_notified', v_notified);
 end $$;
 
 -- ── The scan's state edges (no I/O; set-based; each statement names its edge) ───────────────────────────
@@ -971,7 +1014,13 @@ begin
      and public.catering_refund_notice_status_class(m.status) = 'success';
   get diagnostics n1 = row_count;
   perform set_config('co_ops.refund_notice_step', 'S5', true);
-  update public.catering_refund_notices d set state = 'obsolete', settled_at = v_now
+  -- [GG4] WHY, recorded at the moment it goes obsolete: a reversal notice whose refund is back to `succeeded` = `recovered`
+  update public.catering_refund_notices d set state = 'obsolete', settled_at = v_now,
+         reason = case when d.kind = 'staff_reversal' and exists (
+                         select 1 from public.catering_refund_notice_occurrences o
+                           join public.catering_refund_observed m on m.refund_id = o.refund_id
+                          where o.id = d.occurrence_id and m.status = 'succeeded'
+                            and public.catering_refund_notice_status_class(o.observed_status) <> 'success') then 'recovered' end
    where d.kind not in ('customer_receipt', 'customer_reversal') and d.attempts = 0
      and d.state in ('new', 'scheduled', 'deferred')
      and not public.catering_refund_notice_holds(d.occurrence_id);
@@ -1187,6 +1236,13 @@ begin
   if new.attempts < old.attempts or new.evaluations < old.evaluations then
     raise exception 'refund_notice_immutable' using errcode = 'P0001', detail = 'counters';
   end if;
+  -- [GG8] the decision columns are written ONLY by the UPDATE that freezes the decision (recipient_decided_at null ->
+  -- set): an undecided row (D2 `deferred` included) never carries an address, so a later decision may freeze another
+  if (new.recipient_address is distinct from old.recipient_address or new.recipient_fp is distinct from old.recipient_fp
+      or new.allowlist_outcome is distinct from old.allowlist_outcome or new.payer_customer_id is distinct from old.payer_customer_id)
+     and not (old.recipient_decided_at is null and new.recipient_decided_at is not null) then
+    raise exception 'refund_notice_bad_update' using errcode = 'P0001', detail = 'address_without_decision';
+  end if;
   if old.state in ('accepted', 'suppressed', 'withheld', 'obsolete', 'no_recipient', 'timeout', 'too_late', 'send_failed', 'delivery_unknown') then
     raise exception 'refund_notice_terminal' using errcode = 'P0001', detail = old.state;
   end if;
@@ -1198,6 +1254,7 @@ begin
     ('D5', array['new', 'deferred'], array['scheduled', 'obsolete']),
     ('D7', array['scheduled', 'deferred'], array['deferred', 'timeout']),
     ('D8', array['new', 'deferred'], array['too_late']),
+    ('F1', array['new', 'held', 'scheduled', 'deferred'], array['withheld']),
     ('S1', array['held'], array['scheduled']),
     ('S2', array['held'], array['withheld']),
     ('S3', array['held'], array['timeout']),
@@ -1238,6 +1295,8 @@ begin
                         when new.state = 'scheduled' and new.recipient_address is null then 'no_address' end
     when 'D7' then case when not v_cust then 'customer_only' when not v_dec or old.attempts <> 0 then 'decided_only' end
     when 'D8' then case when v_dec or old.attempts <> 0 then 'undecided_only' end
+    when 'F1' then case when old.kind <> 'customer_receipt' then 'receipt_only' when old.attempts <> 0 then 'unattempted_only'
+                        when new.reason is distinct from 'failure_notified' then 'failure_notified_only' end
     when 'S1' then case when old.kind <> 'customer_receipt' then 'receipt_only' when not v_dec then 'decided_only' end
     when 'S2' then case when old.kind <> 'customer_receipt' then 'receipt_only' when not v_dec then 'decided_only' end
     when 'S3' then case when old.kind <> 'customer_receipt' then 'receipt_only' when not v_dec then 'decided_only' end
@@ -1287,8 +1346,8 @@ language plpgsql stable security definer set search_path = pg_catalog, public as
 declare
   -- @@LITERALS-BEGIN@@
   c_columns constant text := '0e94095a41b9c67ee0b619fc198536b6';
-  c_constraints constant text := 'd77646cb576a1bacf5036ab50d4908b5';
-  c_functions constant text := 'catering_refund_b2_ready():definer:private:4f27bc27024879dfc5093a1cc2a5c1ce;catering_refund_notice_address(text):invoker:private:080ef83ccdf9364999520e94edbdeff9;catering_refund_notice_baseline_batch():invoker:private:538f98ab381c3384212346362772b70b;catering_refund_notice_begin(integer, boolean):definer:worker:9fa067059e6185a40678edfe3dc5d426;catering_refund_notice_begin_io(uuid, uuid, uuid, text, text, jsonb, text, text, text, text):definer:worker:47aafa96db1a5a5f7118087cc5232f86;catering_refund_notice_claim_wait():invoker:private:d647814c7a5c6cfeaf7d0c38dfcf4c95;catering_refund_notice_credential_held(uuid):definer:private:7882a458fc7631f840e8e974ee5d5ba6;catering_refund_notice_customer(uuid):definer:private:30dc4cb71acfaab9da29276724e235b0;catering_refund_notice_dated_ends():definer:private:58d05cf12abcddd5ebf5c03cc23f76ab;catering_refund_notice_decide(uuid, uuid, text, uuid, text):definer:worker:d658bd75fab3c88aa8f835a004e512f6;catering_refund_notice_end(uuid, jsonb):definer:worker:8b2d6d1cd58f80e43eca943eebb62f3e;catering_refund_notice_fanout(text, integer):definer:private:830ca2c35242840c8c584a37765720c6;catering_refund_notice_fp(text):invoker:private:f4baca0998521cd20aa438495c015de2;catering_refund_notice_held_max():invoker:private:b20105c579ded8434f338122435e1e75;catering_refund_notice_hold():invoker:private:00dc839f1a8bd2690e0ad7c2a35aaef7;catering_refund_notice_holds(uuid):definer:private:d8e240b8d1080e5c50ef242f93275de3;catering_refund_notice_inventory():definer:worker:07a1bb40de685420cb455915a970096d;catering_refund_notice_io_cutoff():invoker:private:324852d3a66f22f04a712fb0336e570a;catering_refund_notice_margin():invoker:private:59997ae25f83398d3339223bcdf7f25e;catering_refund_notice_mode():definer:private:e68c861b8afa75aab0aa22fae8c8bfd2;catering_refund_notice_observe(integer):definer:worker:ca5e880d50eadccb3bb8b1d161788150;catering_refund_notice_occurrences_guard_ins():invoker:private:4c4525921ddcc4ded4875861ac8c9b2b;catering_refund_notice_occurrences_guard_upd():invoker:private:d13425288d0df4ab5ca80c750911ce1b;catering_refund_notice_receipt_sentence(text):definer:private:c5d0b7566a7f8aee0e592cae25df1499;catering_refund_notice_recipient_row(text):invoker:private:059d39b1574faa316a9c4b8f394b09b5;catering_refund_notice_render(uuid):definer:private:1e1579f592f78017caf34b79a781fa0e;catering_refund_notice_reversal_mail():invoker:private:-;catering_refund_notice_settle(uuid, uuid, text, text, text):definer:worker:1e9d7c16d757f95893179128becb5b8f;catering_refund_notice_staff(uuid, text, text, uuid):definer:private:bddae5e3b8e4215800761427a2dfa287;catering_refund_notice_staff_ok(uuid, uuid):definer:private:bcefcc93d06d41e8853e884e66aed5f2;catering_refund_notice_status_class(text):invoker:private:f4ec07daff6e43639588537e1b6f5550;catering_refund_notice_status_edges():definer:private:45d0368dbf4a5603211ef3c73dc2eeec;catering_refund_notice_status_word(text):invoker:private:61ed7c2ca1234bac02097342a3df512d;catering_refund_notice_summary(uuid[]):definer:worker:4028fbc4f6d53e5b2795ef60f8aa4d27;catering_refund_notice_tells(text, text):invoker:private:45468d43bfd8c8bb62506ee25334806b;catering_refund_notice_timeout_age():invoker:private:d647814c7a5c6cfeaf7d0c38dfcf4c95;catering_refund_notice_timeout_evaluations():invoker:private:dcdbf073efd30bc0c47c017f48d8e205;catering_refund_notice_too_late():invoker:private:149b31b165ce0512260b832e8240a4a0;catering_refund_notice_unconfirmed_after():invoker:private:a8fd24e8fe30f72a88c1ee4ca75c6b92;catering_refund_notices_guard_ins():invoker:private:8ea7526977c13aea30b0d29d8b9d329c;catering_refund_notices_guard_upd():invoker:private:b3d859a76ea7d6b75f2f4de92d563b6c;catering_refund_notices_installed():definer:private:-;catering_refund_notices_set(boolean):definer:private:5fd0ad851752d1b097ae1e5d397e400b';
+  c_constraints constant text := '58081beacb575544c5d35b7823a9cbc3';
+  c_functions constant text := 'catering_refund_b2_ready():definer:private:4f27bc27024879dfc5093a1cc2a5c1ce;catering_refund_notice_address(text):invoker:private:080ef83ccdf9364999520e94edbdeff9;catering_refund_notice_baseline_batch():invoker:private:538f98ab381c3384212346362772b70b;catering_refund_notice_begin(integer, boolean):definer:worker:656f9c86c7167872ea20ed4065176a68;catering_refund_notice_begin_io(uuid, uuid, uuid, text, text, jsonb, text, text, text, text):definer:worker:e0bf860e9f10d2666a52b12e7528e5cc;catering_refund_notice_claim_wait():invoker:private:d647814c7a5c6cfeaf7d0c38dfcf4c95;catering_refund_notice_credential_held(uuid):definer:private:7882a458fc7631f840e8e974ee5d5ba6;catering_refund_notice_customer(uuid):definer:private:30dc4cb71acfaab9da29276724e235b0;catering_refund_notice_dated_ends():definer:private:58d05cf12abcddd5ebf5c03cc23f76ab;catering_refund_notice_decide(uuid, uuid, text, uuid, text):definer:worker:cd57a13691e895e18915c926e3ef95f0;catering_refund_notice_end(uuid, jsonb):definer:worker:f2715cb39a00cb4af626d3daa862f9b0;catering_refund_notice_fanout(text, integer, uuid[]):definer:private:287938d7ecb2000efd3f35bfdd2df7ea;catering_refund_notice_fp(text):invoker:private:f4baca0998521cd20aa438495c015de2;catering_refund_notice_held_max():invoker:private:b20105c579ded8434f338122435e1e75;catering_refund_notice_hold():invoker:private:00dc839f1a8bd2690e0ad7c2a35aaef7;catering_refund_notice_holds(uuid):definer:private:d8e240b8d1080e5c50ef242f93275de3;catering_refund_notice_inventory():definer:worker:7877671f51a33b75935f6051914ea5e6;catering_refund_notice_io_cutoff():invoker:private:324852d3a66f22f04a712fb0336e570a;catering_refund_notice_margin():invoker:private:59997ae25f83398d3339223bcdf7f25e;catering_refund_notice_mode():definer:private:e68c861b8afa75aab0aa22fae8c8bfd2;catering_refund_notice_observe(integer):definer:worker:9188a1f17b72b25d96050946ad9af16e;catering_refund_notice_occurrences_guard_ins():invoker:private:4c4525921ddcc4ded4875861ac8c9b2b;catering_refund_notice_occurrences_guard_upd():invoker:private:d13425288d0df4ab5ca80c750911ce1b;catering_refund_notice_receipt_sentence(text):definer:private:c5d0b7566a7f8aee0e592cae25df1499;catering_refund_notice_recipient_row(text):invoker:private:059d39b1574faa316a9c4b8f394b09b5;catering_refund_notice_render(uuid):definer:private:1e1579f592f78017caf34b79a781fa0e;catering_refund_notice_reversal_mail():invoker:private:-;catering_refund_notice_settle(uuid, uuid, text, text, text):definer:worker:1e9d7c16d757f95893179128becb5b8f;catering_refund_notice_staff(uuid, text, text, uuid):definer:private:bddae5e3b8e4215800761427a2dfa287;catering_refund_notice_staff_ok(uuid, uuid):definer:private:bcefcc93d06d41e8853e884e66aed5f2;catering_refund_notice_status_class(text):invoker:private:f4ec07daff6e43639588537e1b6f5550;catering_refund_notice_status_edges():definer:private:25ce786fe248ccd8c7538d1055b36cf9;catering_refund_notice_status_word(text):invoker:private:61ed7c2ca1234bac02097342a3df512d;catering_refund_notice_summary(uuid[]):definer:worker:4028fbc4f6d53e5b2795ef60f8aa4d27;catering_refund_notice_tells(text, text):invoker:private:45468d43bfd8c8bb62506ee25334806b;catering_refund_notice_timeout_age():invoker:private:d647814c7a5c6cfeaf7d0c38dfcf4c95;catering_refund_notice_timeout_evaluations():invoker:private:dcdbf073efd30bc0c47c017f48d8e205;catering_refund_notice_too_late():invoker:private:149b31b165ce0512260b832e8240a4a0;catering_refund_notice_unconfirmed_after():invoker:private:a8fd24e8fe30f72a88c1ee4ca75c6b92;catering_refund_notices_guard_ins():invoker:private:8ea7526977c13aea30b0d29d8b9d329c;catering_refund_notices_guard_upd():invoker:private:2950d4a0a5223dacae46b4dada8663fa;catering_refund_notices_installed():definer:private:-;catering_refund_notices_set(boolean):definer:private:ab5615c5bf4f50bf5e468e19bdedc74d';
   -- @@LITERALS-END@@
   t text;
   r text;
@@ -1402,6 +1461,7 @@ declare
   v_part jsonb;
   v_batches integer := 0;
   v_n bigint;
+  v_pays uuid[];
 begin
   if p_on is null then raise exception 'invalid_request' using errcode = 'P0001'; end if;
   select * into c from public.catering_refund_notice_control x where x.id for update;
@@ -1417,11 +1477,19 @@ begin
   get diagnostics v_n = row_count;
   if v_n <> 1 then raise exception 'notice_control_missing' using errcode = 'P0001'; end if;
   if p_on then
+    -- [GG1] BEFORE any batch, the WHOLE baseline payment set (every payment a mirror row or a request names) FOR KEY
+    -- SHARE, in ascending id, in ONE statement (after the control row: the ONE order). Every batch is held to that set,
+    -- so no batch takes a payment lock out of order (a 0303 attach takes the payments of a quote ascending, FOR UPDATE).
+    select array_agg(x.id order by x.id) into v_pays from (
+      select m.payment_id as id from public.catering_refund_observed m
+      union select r.payment_id from public.catering_refund_requests r) x;
+    v_pays := coalesce(v_pays, '{}'::uuid[]);
+    perform 1 from public.catering_payments p where p.id = any(v_pays) order by p.id for key share;
     -- [FX-12] the WHOLE baseline, in bounded batches inside this one statement: never a remainder left for the next
     -- live pass to treat as a change (more than 1,000 batches = refuse; nothing is recorded ON).
     v_base := jsonb_build_object('by_kind', '{}'::jsonb, 'overflow', 0);
     loop
-      v_part := public.catering_refund_notice_fanout('set', public.catering_refund_notice_baseline_batch());
+      v_part := public.catering_refund_notice_fanout('set', public.catering_refund_notice_baseline_batch(), v_pays);
       v_batches := v_batches + 1;
       v_base := jsonb_build_object('overflow', v_part -> 'overflow', 'by_kind', (
         select coalesce(jsonb_object_agg(u.k, u.n), '{}'::jsonb) from (
@@ -1459,7 +1527,7 @@ begin
   if not public.catering_refund_notices_installed() then return jsonb_build_object('result', 'install_drift'); end if;
   select * into c from public.catering_refund_notice_control x where x.id for update;
   if not c.notices_on then return jsonb_build_object('result', 'notices_off'); end if;
-  v := public.catering_refund_notice_fanout('observe', least(greatest(coalesce(p_limit, 500), 1), 2000));
+  v := public.catering_refund_notice_fanout('observe', least(greatest(coalesce(p_limit, 500), 1), 2000), null);
   update public.catering_refund_notice_control x
      set last_observe_at = clock_timestamp(),
          last_observe_counts = jsonb_build_object('sighted', v -> 'sighted', 'overflow', v -> 'overflow', 'occurrences', v -> 'occurrences')
@@ -1522,7 +1590,7 @@ begin
     return jsonb_build_object('claimed', false, 'reason', case when not c.notices_on then 'notices_not_recorded' else 'maintenance' end,
                               'settled', v_ends);
   end if;
-  v_scan := public.catering_refund_notice_fanout('scan', 5000);
+  v_scan := public.catering_refund_notice_fanout('scan', 5000, null);
   v_edges := public.catering_refund_notice_status_edges();
   v_ends := public.catering_refund_notice_dated_ends();
   v_now := clock_timestamp();
@@ -1687,10 +1755,17 @@ begin
       v_addr := cu.o_address; v_fp := cu.o_fp; v_payer := cu.o_customer_id;
     end if;
   else
-    -- staff: staff_ok + the address -> the mode re-read -> the staff switch -> the holds-predicate (2.6b)
+    -- staff: [GG3] the mailbox FIRST -> staff_ok + the address -> the mode re-read -> the staff switch -> the
+    -- holds-predicate (2.6b)
     v_addr := public.catering_refund_notice_address((select u.email from public.users u where u.id = d.recipient_user_id));
     v_fp := public.catering_refund_notice_fp(v_addr);
-    if d.recipient_user_id is null or not public.catering_refund_notice_staff_ok(d.recipient_user_id,
+    if v_addr is not null and exists (select 1 from public.catering_refund_notices x
+                                       where x.occurrence_id = d.occurrence_id and x.id <> d.id and x.recipient_address = v_addr) then
+      -- [FX-2] [GG3] another delivery of the SAME occurrence already froze this mailbox (an address handed over between
+      -- two decisions): this row never freezes it, whatever the switches say (ahead of every D1). Decided under the
+      -- payment lock, which every sibling's decide takes.
+      v_step := 'D5'; v_state := 'obsolete'; v_reason := 'duplicate_destination'; v_addr := null; v_fp := null;
+    elsif d.recipient_user_id is null or not public.catering_refund_notice_staff_ok(d.recipient_user_id,
          (select q.location_id from public.catering_payments p join public.catering_quotes q on q.id = p.quote_id where p.id = d.payment_id))
        or v_addr is null then
       v_state := 'suppressed'; v_reason := 'recipient_unauthorized'; v_step := 'D1'; v_addr := null; v_fp := null;
@@ -1700,14 +1775,15 @@ begin
       v_state := 'suppressed'; v_reason := 'email_off'; v_step := 'D1';
     elsif p_env_outcome <> 'open' then
       v_state := 'suppressed'; v_reason := 'staff_email_off'; v_step := 'D1';
-    elsif exists (select 1 from public.catering_refund_notices x
-                   where x.occurrence_id = d.occurrence_id and x.id <> d.id and x.recipient_address = v_addr) then
-      -- [FX-2] another delivery of the SAME occurrence already froze this mailbox (an address handed over between two
-      -- decisions): never a second email to it. Decided under the payment lock, which every sibling's decide takes.
-      v_step := 'D5'; v_state := 'obsolete'; v_reason := 'duplicate_destination'; v_addr := null; v_fp := null;
     else
       v_step := 'D5';
       v_state := case when public.catering_refund_notice_holds(d.occurrence_id) then 'scheduled' else 'obsolete' end;
+      -- [GG4] a reversal notice whose refund is back to `succeeded` records why it is not needed
+      if v_state = 'obsolete' and d.kind = 'staff_reversal' and m.status = 'succeeded' and exists (
+           select 1 from public.catering_refund_notice_occurrences o
+            where o.id = d.occurrence_id and public.catering_refund_notice_status_class(o.observed_status) <> 'success') then
+        v_reason := 'recovered';
+      end if;
     end if;
   end if;
 
@@ -1764,6 +1840,11 @@ declare
   v_efp text;
   v_shop uuid;
   v_expect_key text;
+  v_pre record;
+  v_tell_to jsonb := '[]'::jsonb;
+  v_tell_users uuid[];
+  v_tell_ready boolean := false;
+  v_tell_occ uuid;
 begin
   if p_notice is null or p_claim is null then raise exception 'invalid_request' using errcode = 'P0001'; end if;
   if p_env_outcome is null or p_env_outcome not in ('open', 'allowlist_closed', 'not_allowlisted', 'portal_allowlist', 'staff_email_off',
@@ -1772,8 +1853,27 @@ begin
   end if;
   select * into c from public.catering_refund_notice_control x where x.id for share;
   if not public.catering_refund_notices_installed() then return jsonb_build_object('result', 'install_drift'); end if;
-  select x.payment_id into v_pid from public.catering_refund_notices x where x.id = p_notice;
+  select x.payment_id, x.kind, x.attempts, x.recipient_decided_at, x.payer_customer_id, x.recipient_fp, x.refund_id
+    into v_pre from public.catering_refund_notices x where x.id = p_notice;
   if not found then return jsonb_build_object('result', 'claim_lost'); end if;
+  v_pid := v_pre.payment_id;
+  -- [GG6] a first-attempt receipt whose payer or address moved away from the frozen ones (MVCC pre-check, no lock) may
+  -- end `recipient_changed` below, and its staff item is then recorded in THIS transaction: the item's staff recipients
+  -- are resolved here and their users rows taken FOR KEY SHARE in ascending id, BEFORE the payment row (control ->
+  -- users -> payment: the ONE order). A change first seen under the lock is deferred instead (see step 6).
+  if v_pre.kind = 'customer_receipt' and v_pre.attempts = 0 and v_pre.recipient_decided_at is not null then
+    select * into cu from public.catering_refund_notice_customer(v_pid);
+    if cu.o_outcome = 'ok' and (cu.o_customer_id is distinct from v_pre.payer_customer_id or cu.o_fp is distinct from v_pre.recipient_fp) then
+      select coalesce(jsonb_agg(jsonb_build_object('key', st.o_user_id::text, 'user_id', st.o_user_id, 'lang', st.o_language)
+                                order by st.o_user_id), '[]'::jsonb)
+        into v_tell_to from public.catering_refund_notice_staff(v_pid, 'staff_tell_customer', v_pre.refund_id, null) st;
+      select array_agg((r ->> 'user_id')::uuid order by (r ->> 'user_id')::uuid) into v_tell_users from jsonb_array_elements(v_tell_to) r;
+      if v_tell_users is not null then
+        perform 1 from public.users u where u.id = any(v_tell_users) order by u.id for key share;
+      end if;
+      v_tell_ready := true;
+    end if;
+  end if;
   select p.id, p.provider_ref, q.location_id as shop into v_pay
     from public.catering_payments p left join public.catering_quotes q on q.id = p.quote_id where p.id = v_pid for no key update of p;
   select * into d from public.catering_refund_notices x where x.id = p_notice for update;
@@ -1873,6 +1973,12 @@ begin
         else v_fail_state := 'suppressed'; v_fail_reason := cu.o_outcome; end if;
       elsif cu.o_customer_id is distinct from d.payer_customer_id or cu.o_fp is distinct from d.recipient_fp then
         if v_retry then v_fail_state := 'delivery_unknown'; v_fail_reason := 'withdrawn_after_attempt';
+        elsif d.kind = 'customer_receipt' and not v_tell_ready then
+          -- [GG6] the move appeared only under the lock (after the pre-check): the tell's users rows are not held, so this
+          -- row is NOT ended here; one evaluation on the retry ladder (B2), and the next pass's pre-check locks them first
+          v_eval := d.evaluations + case when d.last_evaluation_claim is distinct from p_claim then 1 else 0 end;
+          v_first := coalesce(d.first_evaluated_at, v_now);
+          v_fail_state := 'deferred';
         else v_fail_state := 'suppressed'; v_fail_reason := 'recipient_changed'; end if;
       end if;
     end if;
@@ -1880,7 +1986,15 @@ begin
     -- staff: the holds-predicate, then staff_ok + the frozen fingerprint [Y4] [AA4]
     if not public.catering_refund_notice_holds(d.occurrence_id) then
       if v_retry then v_fail_state := 'delivery_unknown'; v_fail_reason := 'withdrawn_after_attempt';
-      else v_fail_state := 'obsolete'; end if;
+      else
+        v_fail_state := 'obsolete';
+        -- [GG4] a reversal notice whose refund is back to `succeeded` records why it is not needed
+        if d.kind = 'staff_reversal' and m.status = 'succeeded' and exists (
+             select 1 from public.catering_refund_notice_occurrences o
+              where o.id = d.occurrence_id and public.catering_refund_notice_status_class(o.observed_status) <> 'success') then
+          v_fail_reason := 'recovered';
+        end if;
+      end if;
     elsif not public.catering_refund_notice_staff_ok(d.recipient_user_id, v_shop)
           or public.catering_refund_notice_fp(public.catering_refund_notice_address(
                (select u.email from public.users u where u.id = d.recipient_user_id))) is distinct from d.recipient_fp then
@@ -1930,6 +2044,32 @@ begin
     get diagnostics v_n = row_count;
     perform set_config('co_ops.refund_notice_step', '', true);
     if v_n <> 1 then raise exception 'refund_notice_write_defect' using errcode = 'P0001'; end if;
+    if v_fail_reason = 'recipient_changed' and d.kind = 'customer_receipt' then
+      -- [GG6] [BB3] the staff item (`staff_tell_customer`) in the SAME transaction as the terminal decision: an OFF that
+      -- commits before `_end` cannot lose it; while OFF it waits (it is never baselined: the occurrence is `live` now) and
+      -- is mailed at the next ON. Its users rows were locked before the payment row; the payment row is held. The status is
+      -- `succeeded` here (step 5), so the item is due at once. The delivery mode is read in the delivery INSERT [AA5].
+      insert into public.catering_refund_notice_occurrences (kind, occurrence_key, decision, refund_id, payment_id, location_id, trigger_at)
+        values ('staff_tell_customer', d.refund_id, 'live', d.refund_id, v_pid, v_shop, v_now)
+        on conflict (kind, occurrence_key) do nothing
+        returning id into v_tell_occ;
+      get diagnostics v_n = row_count;
+      if v_n = 1 then
+        perform set_config('co_ops.refund_notice_step', 'I', true);
+        insert into public.catering_refund_notices (occurrence_id, kind, recipient_key, payment_id, refund_id, request_id,
+            recipient_user_id, language, policy_mode, policy_decided_at, state, reason)
+        select v_tell_occ, 'staff_tell_customer', r ->> 'key', v_pid, d.refund_id, null, (r ->> 'user_id')::uuid,
+               coalesce(r ->> 'lang', 'en'), md.mode, clock_timestamp(),
+               case when r ->> 'key' = 'none' then 'no_recipient' when md.mode = 'live' then 'new' else 'suppressed' end,
+               case when r ->> 'key' <> 'none' and md.mode <> 'live' then 'email_off' end
+          from jsonb_array_elements(case when jsonb_array_length(v_tell_to) = 0 then '[{"key": "none"}]'::jsonb else v_tell_to end) r
+          cross join (select public.catering_refund_notice_mode() as mode) md
+         order by r ->> 'key';
+        get diagnostics v_n = row_count;
+        perform set_config('co_ops.refund_notice_step', '', true);
+        if v_n < 1 then raise exception 'refund_notice_write_defect' using errcode = 'P0001'; end if;
+      end if;
+    end if;
     return jsonb_build_object('result', v_fail_state, 'reason', v_fail_reason);
   end if;
 
@@ -2026,7 +2166,7 @@ begin
   if p_claim is null then raise exception 'invalid_request' using errcode = 'P0001'; end if;
   select * into c from public.catering_refund_notice_control x where x.id for update;
   if c.notices_on and public.catering_refund_notices_installed() then
-    v_tells := public.catering_refund_notice_fanout('tells', 5000);
+    v_tells := public.catering_refund_notice_fanout('tells', 5000, null);
   end if;
   v_now := clock_timestamp();
   update public.catering_refund_notice_control x
@@ -2132,16 +2272,14 @@ begin
                          where d.kind not in ('customer_receipt', 'customer_reversal') and d.state = 'delivery_unknown'),
     'requests_released', (select count(*) from public.catering_refund_requests r where r.status = 'failed' and r.last_error_code = 'released_no_refund'),
     'requests_never_sent', (select count(*) from public.catering_refund_requests r where r.status = 'failed' and r.last_error_code = 'never_sent'),
-    -- [FX-4] BB1's narrowed sentence: a non-succeeded status back to succeeded before its staff notice was sent (every
-    -- delivery of the notice obsolete, and B2's NEXT sighting of the refund is `succeeded`): not mailed, counted here
+    -- [FX-4] [GG4] BB1's narrowed sentence: a non-succeeded status back to succeeded before its staff notice was sent:
+    -- not mailed, counted here FROM THE RECORDED REASON (every delivery of the notice obsolete, at least one `recovered`:
+    -- the refund was `succeeded` again at the moment it went obsolete), never from the sighting sequence
     'reversals_obsoleted_by_recovery', (select count(*) from public.catering_refund_notice_occurrences o
                                          where o.kind = 'staff_reversal' and o.decision = 'live'
-                                           and public.catering_refund_notice_status_class(o.observed_status) <> 'success'
-                                           and exists (select 1 from public.catering_refund_notices d where d.occurrence_id = o.id)
-                                           and not exists (select 1 from public.catering_refund_notices d where d.occurrence_id = o.id and d.state <> 'obsolete')
-                                           and exists (select 1 from public.catering_refund_notice_occurrences n
-                                                        where n.kind = 'refund_sighting' and n.refund_id = o.refund_id
-                                                          and n.observed_seq = o.observed_seq + 1 and n.observed_status = 'succeeded')));
+                                           and exists (select 1 from public.catering_refund_notices d
+                                                        where d.occurrence_id = o.id and d.state = 'obsolete' and d.reason = 'recovered')
+                                           and not exists (select 1 from public.catering_refund_notices d where d.occurrence_id = o.id and d.state <> 'obsolete')));
 end $$;
 
 -- ── Privileges: stated, never inherited ─────────────────────────────────────────────────────────────────
@@ -2159,7 +2297,7 @@ begin
     'catering_refund_notice_staff_ok(uuid, uuid)', 'catering_refund_notice_customer(uuid)', 'catering_refund_notice_recipient_row(text)',
     'catering_refund_notice_staff(uuid, text, text, uuid)', 'catering_refund_notice_credential_held(uuid)',
     'catering_refund_notice_holds(uuid)', 'catering_refund_notice_receipt_sentence(text)', 'catering_refund_notice_tells(text, text)',
-    'catering_refund_notice_fanout(text, integer)', 'catering_refund_notice_status_edges()', 'catering_refund_notice_dated_ends()',
+    'catering_refund_notice_fanout(text, integer, uuid[])', 'catering_refund_notice_status_edges()', 'catering_refund_notice_dated_ends()',
     'catering_refund_notice_render(uuid)',
     'catering_refund_notice_occurrences_guard_ins()', 'catering_refund_notice_occurrences_guard_upd()',
     'catering_refund_notices_guard_ins()', 'catering_refund_notices_guard_upd()',

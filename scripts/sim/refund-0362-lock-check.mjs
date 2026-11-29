@@ -31,8 +31,12 @@
  * and the observation row FOR UPDATE, ascending, BEFORE any delete -> the two update guards off -> deliveries ->
  * occurrences -> guards on -> installed() true, else rollback), then B1's rows, the requests, the fixture owner's audit
  * rows, the payments, quotes, lead, customer, memberships, users, shop and ledger row by the fixture's ids; the
- * observation row back to its install state. A second read proves every count is 0. L18-L20 prove that FULL order (to
- * the payment row) against B1's F5, F6 and F8 in both start orders, with the waits observed. L20's F8 is its PROBE
+ * observation row back to its install state. A second read proves every count is 0. [GG2] L18-L20 race EXACTLY those
+ * statements (`cleanupStatements`, the text `cleanupSQL` commits: every parent lock, every delete, the observation
+ * reset; rolled back) against B1's F5, F5 + F6 and F8 in both start orders, with the waits observed. [GG1] L21 races the
+ * turn-on `notices_set(true)` in batches of ONE (the constant re-emitted inside that rolled-back session) over A < B of
+ * one quote (B the newer sighting) against the REAL 0303 attach, both orders; it turns notices OFF and ON again with the
+ * real statement (committed, 2 more transitions per order, SIM ONLY). L20's F8 is its PROBE
  * (the real body to its first answer, holding users SH + payments NKU), which needs parts_ready() true: a B3 stand-in
  * `catering_refund_b3_ready()` is CREATED for L20 only and DROPPED right after (and by the cleanup if a step failed).
  * PRE-FLIGHT (read-only): the sim only; 0359 and 0362 installed; 0362 intact (installed() true) with notices OFF;
@@ -196,23 +200,6 @@ const cleanupOneBody = (f, i) => `select 1 from public.catering_refund_notice_co
     do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $inst$;
     ${capture("r := jsonb_build_object('cleaned', true);")}`;
 
-/** [FX-1] the FULL fixture cleanup of payment i, to the payment row (the holder or racer of L18-L20; rolled back). */
-const fullCleanupBody = (f, i) => `select 1 from public.catering_refund_notice_control where id for update;
-    select 1 from public.users where id in (${[f.owner, f.mgr].sort().map(q).join(',')}) order by id for update;
-    select 1 from public.catering_quotes where id in (${q(f.q[Math.min(i, 6)])}) order by id for update;
-    select 1 from public.catering_payments where id = any(array[${q(f.p[i])}]::uuid[]) order by id for update;
-    alter table public.catering_refund_notices disable trigger catering_refund_notices_guard_upd;
-    alter table public.catering_refund_notice_occurrences disable trigger catering_refund_notice_occurrences_guard_upd;
-    delete from public.catering_refund_notices where payment_id = ${q(f.p[i])};
-    delete from public.catering_refund_notice_occurrences where payment_id = ${q(f.p[i])};
-    alter table public.catering_refund_notices enable trigger catering_refund_notices_guard_upd;
-    alter table public.catering_refund_notice_occurrences enable trigger catering_refund_notice_occurrences_guard_upd;
-    do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: installed() false'; end if; end $inst$;
-    delete from public.catering_refund_observed where payment_id = ${q(f.p[i])};
-    delete from public.catering_refund_payment_state where payment_id = ${q(f.p[i])};
-    delete from public.catering_refund_requests where payment_id = ${q(f.p[i])};
-    delete from public.catering_payments where id = ${q(f.p[i])};
-    ${capture("r := jsonb_build_object('cleaned_to_payment', true);")}`;
 const f5Body = (f, i) => capture(callInto(`public.catering_refund_read_begin(${q(f.p[i])})`));
 /** B1's F8 that HOLDS its locks: its PROBE (p_reads null) takes the actor's users row FOR SHARE and the order's payments
  *  FOR NO KEY UPDATE, then answers without raising (a refusal RAISES, and the capture block would release its locks).
@@ -224,9 +211,11 @@ const B3_DROP_SQL = `begin; drop function public.catering_refund_b3_ready(); com
 const RESTORE_OBSERVATION = `update public.catering_refund_observation set transitions = 0, observe_on = false, transitioned_at = null, resumed_at = null,
     lease_until = null, last_claim_at = null, last_claim_transitions = null, last_claim_id = null, last_pass_ended_at = null, last_pass_reads = null,
     last_pass_complete = null where id`;
-export function cleanupSQL(f) {
+/** [FX-1] [GG2] THE fixture cleanup's statements, in 0362's ONE order. `cleanupSQL` commits them; L18-L20 race EXACTLY
+ *  these statements (rolled back) against B1's F5 / F5+F6 / F8: never a one-payment variant. */
+export function cleanupStatements(f) {
   const P = pArr(f);
-  return `begin;
+  return `
     select 1 from public.catering_refund_notice_control where id for update;
     select 1 from public.users where id in (${[f.owner, f.mgr].sort().map(q).join(',')}) order by id for update;
     select 1 from public.catering_quotes where id in (${f.q.map(q).join(',')}) order by id for update;
@@ -254,9 +243,19 @@ export function cleanupSQL(f) {
     update public.catering_refund_notice_control set lease_until = null where id;
     ${f.b3Created ? 'drop function if exists public.catering_refund_b3_ready();' : ''}
     ${f.opened ? 'select public.catering_refund_notices_set(false);' : ''}
-    ${RESTORE_OBSERVATION};
+    ${RESTORE_OBSERVATION};`;
+}
+export function cleanupSQL(f) {
+  return `begin;${cleanupStatements(f)}
     commit;`;
 }
+/** [GG2] the race side of L18-L20: the REAL cleanup statements, then its answer (the caller's transaction rolls back). */
+export const cleanupRaceBody = f => `${cleanupStatements(f)}
+    ${capture("r := jsonb_build_object('cleaned', true);")}`;
+/** [GG1] the turn-on baseline in batches of ONE (the constant re-emitted INSIDE this transaction only; it rolls back). */
+const BASELINE_BATCH_ONE = "create or replace function public.catering_refund_notice_baseline_batch() returns integer language sql immutable set search_path = pg_catalog, public as $bb$ select 1 $bb$;";
+const baselineOneBody = () => `${BASELINE_BATCH_ONE}
+    ${capture(callInto('public.catering_refund_notices_set(true)'))}`;
 export function leftoverSQL(f) {
   const P = pArr(f);
   return `select
@@ -467,18 +466,19 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
         noDeadlock(x.holder, x.racer); return `blocked=${x.blocked}`;
       });
     }
-    // ── [FX-1] the FULL fixture cleanup (parents locked first, then B2 -> B1 -> main rows) vs B1's F5 / F6 / F8 ──
+    // ── [FX-1] [GG2] the scripts' REAL cleanup (cleanupStatements: parents locked first, the observation row, then B2 -> B1 ->
+    //    main rows, every parent delete and the observation reset; rolled back) vs B1's F5 / F5 + F6 / F8 ──
     for (const [label, body] of [['L18 F5 read_begin', (i) => f5Body(f, i)], ['L19 F5 + F6 a whole read', (i) => readBody(f, i, byPay.get(i) ?? [])],
                                  ['L20 F8 reserve (its probe: users SH -> payments NKU, held)', (i) => reserveProbeBody(f, i)]]) {
       if (label.startsWith('L20')) { await query(B3_STAND_IN_SQL); f.b3Created = true; }
       for (const order of ['cleanup-first', 'b1-first']) {
-        await step(`${label} vs the FULL fixture cleanup (control -> users -> quotes -> payments FOR UPDATE before any delete), ${order}: the second waits at its FIRST lock, no deadlock`, async () => {
+        await step(`${label} vs the REAL fixture cleanup (cleanupStatements: control -> users -> quotes -> payments -> observation FOR UPDATE before any delete, then every delete and the observation reset), ${order}: the second waits at its FIRST lock, no deadlock`, async () => {
           await fresh(2);
-          const cln = { body: fullCleanupBody(f, 2), role: null, end: 'rollback' }, b1 = { body: body(2), role: SVC, end: 'rollback' };
+          const cln = { body: cleanupRaceBody(f), role: null, end: 'rollback' }, b1 = { body: body(2), role: SVC, end: 'rollback' };
           const x = order === 'cleanup-first' ? await race(cln, b1, `${label.split(' ')[0]}${order[0]}`) : await race(b1, cln, `${label.split(' ')[0]}${order[0]}`);
           noDeadlock(x.holder, x.racer);
           const cleaned = order === 'cleanup-first' ? x.holder : x.racer;
-          assert.ok(selfTest || cleaned?.ok?.cleaned_to_payment === true, `the cleanup ran to the payment row (${JSON.stringify(cleaned)?.slice(0, 200)})`);
+          assert.ok(cleaned?.ok?.cleaned === true, `the REAL cleanup ran to its end (${JSON.stringify(cleaned)?.slice(0, 200)})`);
           if (label.startsWith('L20')) {
             const b1 = order === 'cleanup-first' ? x.racer : x.holder;
             assert.ok(selfTest || b1?.ok?.probe === true, `F8 ran its real body to the probe answer (${JSON.stringify(b1)?.slice(0, 200)})`);
@@ -487,6 +487,21 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
         });
       }
       if (label.startsWith('L20') && f.b3Created) { await query(B3_DROP_SQL); f.b3Created = false; }
+    }
+    // ── [GG1] the turn-on baseline in MORE than one batch (batch of 1, re-emitted in that session only) over A < B of one
+    //    quote (B the newer sighting, so batch 1 takes B) vs the REAL 0303 attach (quote, then A, B FOR UPDATE ascending) ──
+    for (const order of ['baseline-first', 'attach-first']) {
+      await step(`L21 [GG1] notices_set(true), multi-batch, over A < B (B newer) vs 0303 attach, ${order}: the second waits at its FIRST lock, no deadlock, >1 batch`, async () => {
+        await tx(`L21${order[0]}-off`, noticesSetBody(false), null);
+        await fresh(6); await pause(1100); await fresh(7);
+        const base = { body: baselineOneBody(), role: null, end: 'rollback' }, att = { body: attachBody(f, 6), role: SVC };
+        const x = order === 'baseline-first' ? await race(base, att, `L21${order[0]}`) : await race(att, base, `L21${order[0]}`);
+        noDeadlock(x.holder, x.racer);
+        const b = order === 'baseline-first' ? x.holder : x.racer;
+        assert.ok(selfTest || Number(b?.ok?.baseline_batches) >= 2, `the baseline ran in more than one batch (${JSON.stringify(b)?.slice(0, 300)})`);
+        await tx(`L21${order[0]}-on`, noticesSetBody(true), null);
+        return `blocked=${x.blocked} batches=${b?.ok?.baseline_batches ?? '-'}`;
+      });
     }
     await step('_begin vs B1 F13 sweep_begin: PROCEEDS (the scan reads B1 rows by MVCC)', async () => {
       const x = await proceed({ body: beginBody(), role: SVC }, { body: sweepBody(), role: SVC, end: 'rollback' }, 'BF13');

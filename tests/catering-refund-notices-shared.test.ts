@@ -16,6 +16,8 @@ import {
   REFUND_NOTICE_TERMINAL,
   RESEND_DEFINITE_REFUSALS,
   refundCustomerEmailLine,
+  refundAllowlistValid,
+  refundNoticeAddressValid,
   refundNoticeDelivery,
   refundNoticeReasonGroup,
   refundNoticeStatusClass,
@@ -170,6 +172,51 @@ describe("twins with 0362 [AA7] [BB8] [B2-21]", () => {
     expect(refundNoticeTells("withheld", "refund_failed")).toBe(false);
     expect(refundNoticeTells("send_failed", null)).toBe(true);
   });
+
+  // [GG7] ONE token table, fed to the TS entry check AND to the SQL address validator (PGlite carrying the real 0362)
+  const TOKENS: string[] = [
+    "pat@example.test", "  Pat@Example.TEST  ", "pat@example.test.", "a.b-c+d_e@sub.example.test",
+    "\tpat@example.test", "pat@example.test\n", "pat@example.test\r", "pat\u000b@example.test", "pat\u000c@example.test",
+    "pa\u0001t@example.test", "pat\u001f@example.test", "pat\u007f@example.test", "pa t@example.test",
+    "pat@@example.test", "pat@example", "@example.test", "pat@", "pat@.test", "pat.example.test",
+    "<pat@example.test>", "pat@example.test;x", "\"pat\"@example.test", "pat(x)@example.test", "pat,x@example.test",
+    `${"a".repeat(241)}@example.test`, `${"a".repeat(242)}@example.test`,
+    "\u00fc@example.test", "\u00dc@EXAMPLE.TEST", "pat@ex\u00e4mple.test", "pat\u00a0@example.test", "pat\u0085@example.test",
+    "pat\u2028@example.test", "pat\u2007@example.test", "pat\u1680@example.test", "pat\u3000@example.test",
+    "pat\u{1F600}@example.test", `${"\u{1F600}".repeat(241)}@example.test`, `${"\u{1F600}".repeat(242)}@example.test`,
+    "*", "", "   ", "x",
+  ];
+  const sqlAddress = async (t: string) => (await db.query<{ a: string | null }>("select public.catering_refund_notice_address($1) as a", [t])).rows[0]!.a;
+  it("[GG7] refundNoticeAddressValid answers EXACTLY what catering_refund_notice_address answers, token by token", async () => {
+    expect(TOKENS[24]!.length).toBe(254);
+    for (const t of TOKENS) expect([JSON.stringify(t), refundNoticeAddressValid(t)]).toEqual([JSON.stringify(t), (await sqlAddress(t)) !== null]);
+    expect(refundNoticeAddressValid("pa\u0001t@example.test")).toBe(false); // Astra FX-8: an interior control character
+    expect(refundNoticeAddressValid("  Pat@Example.TEST  ")).toBe(true);
+  });
+  it("[GG7] the class, for EVERY code point: the TS twin refuses exactly what the database classifies [:space:] / [:cntrl:]", async () => {
+    const census = (await db.query<{ lo: number; hi: number }>(`with c as (select g from generate_series(1, 1114111) g where g not between 55296 and 57343),
+        m as (select g from c where chr(g) ~ '[[:space:][:cntrl:]]'), runs as (select g, g - row_number() over (order by g) as grp from m)
+        select min(g)::int as lo, max(g)::int as hi from runs group by grp order by lo`)).rows.map((x) => [x.lo, x.hi]);
+    const refused: number[][] = [];
+    const add = (cp: number) => { const last = refused[refused.length - 1]; if (last && last[1] === cp - 1) last[1] = cp; else refused.push([cp, cp]); };
+    for (let cp = 1; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const ch = String.fromCodePoint(cp);
+      if ('@<>,;"()'.includes(ch)) continue; // the seven separators: refused by name, not by class
+      if (!refundNoticeAddressValid(`a${ch}b@example.test`)) add(cp);
+    }
+    expect(refused).toEqual(census);
+  });
+  it("[GG7] the allowlist entry check: a token the SQL refuses closes the gate beside a matching entry; one it accepts does not", async () => {
+    const PAT = "pat@example.test";
+    for (const t of TOKENS.filter((x) => !x.includes(","))) {
+      const piece = t.replace(/^ +| +$/g, "");
+      const valid = piece === "" || piece === "*" || (await sqlAddress(t)) !== null;
+      expect([JSON.stringify(t), refundAllowlistValid(`${PAT},${t}`)]).toEqual([JSON.stringify(t), valid]);
+      expect([JSON.stringify(t), refundNoticeDelivery({ allowlist: `${PAT},${t}`, portalAllowlist: "*", email: PAT })])
+        .toEqual([JSON.stringify(t), valid ? "open" : "allowlist_closed"]);
+    }
+  });
 });
 
 // ── The panel line and the reason groups [B2-18] ──────────────────────────────────────────────────────────
@@ -218,8 +265,8 @@ describe("refundNoticeReasonGroup: a group for every terminal, each with en AND 
       recipient_unauthorized: "unauthorized",
       currency_unsupported: "currency", // [FX-3]
     },
-    withheld: { refund_failed: "refund_failed", refund_canceled: "refund_canceled" },
-    obsolete: { duplicate_destination: "duplicate" }, // [FX-2]
+    withheld: { refund_failed: "refund_failed", refund_canceled: "refund_canceled", failure_notified: "failure_notified" }, // [GG5]
+    obsolete: { duplicate_destination: "duplicate", recovered: "not_shown" }, // [FX-2] [GG4]
     timeout: { evaluation_timeout: "checked_in_time", held_too_long: "checked_in_time" },
     delivery_unknown: { cutoff_reached: "maybe_sent", withdrawn_after_attempt: "maybe_sent", provider_context_changed: "maybe_sent",
       envelope_changed: "maybe_sent", key_conflict: "maybe_sent" },
@@ -241,7 +288,7 @@ describe("refundNoticeReasonGroup: a group for every terminal, each with en AND 
   it("[B2-18] every group of every terminal has en and es keys catering.refunds.notice.reason.<group>", () => {
     const groups = new Set<string>();
     for (const state of REFUND_NOTICE_TERMINAL) {
-      // obsolete carries no reason, or FX-2's duplicate_destination
+      // obsolete carries no reason, or FX-2's duplicate_destination, or GG4's recovered
       const reasons = [...((REFUND_NOTICE_REASONS as Record<string, readonly string[]>)[state] ?? [null]), ...(state === "obsolete" ? [null] : [])];
       for (const r of reasons) {
         const g = refundNoticeReasonGroup(state, r);
@@ -249,7 +296,7 @@ describe("refundNoticeReasonGroup: a group for every terminal, each with en AND 
         groups.add(g!);
       }
     }
-    expect([...groups].sort()).toEqual([...REFUND_NOTICE_REASON_GROUPS].sort()); // [FX-2] [FX-3]: 15 groups, the closed list
+    expect([...groups].sort()).toEqual([...REFUND_NOTICE_REASON_GROUPS].sort()); // [FX-2] [FX-3] [GG5]: 16 groups, the closed list
     for (const g of groups) {
       const key = `catering.refunds.notice.reason.${g}`;
       expect([key, typeof EN[key], typeof ES[key]]).toEqual([key, "string", "string"]);

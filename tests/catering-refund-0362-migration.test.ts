@@ -129,7 +129,7 @@ describe("b2_lock_order_census [AA3] [BB5] [O3-3]", () => {
     expect(ii).toBeGreaterThan(ip);
     expect(s.filter((x) => LOCK.test(x))).toHaveLength(2);
   });
-  it.each([["catering_refund_notice_decide"], ["catering_refund_notice_begin_io"], ["catering_refund_notice_settle"]])(
+  it.each([["catering_refund_notice_decide"], ["catering_refund_notice_settle"]])(
     "%s: control FOR SHARE -> ONE payment FOR NO KEY UPDATE -> the notice FOR UPDATE [BB6]", (n) => {
       const locks = statements(fn(n)).filter((x) => LOCK.test(x));
       expect(locks).toHaveLength(3);
@@ -137,6 +137,26 @@ describe("b2_lock_order_census [AA3] [BB5] [O3-3]", () => {
       expect(locks[1]).toMatch(/catering_payments p .*for no key update/);
       expect(locks[2]).toMatch(/catering_refund_notices x where x\.id = p_notice for update$/);
     });
+  it("[GG6] catering_refund_notice_begin_io: control FOR SHARE -> the tell's users FOR KEY SHARE (ONE ascending statement) -> ONE payment FOR NO KEY UPDATE -> the notice FOR UPDATE", () => {
+    const locks = statements(fn("catering_refund_notice_begin_io")).filter((x) => LOCK.test(x));
+    expect(locks).toHaveLength(4);
+    expect(locks[0]).toMatch(/catering_refund_notice_control x where x\.id for share$/);
+    expect(locks[1]).toMatch(/(^|then )perform 1 from public\.users u where u\.id = any\(v_tell_users\) order by u\.id for key share$/);
+    expect(locks[2]).toMatch(/catering_payments p .*for no key update/);
+    expect(locks[3]).toMatch(/catering_refund_notices x where x\.id = p_notice for update$/);
+    // the tell's inserts come after the terminal UPDATE (and so after every lock)
+    const b = fn("catering_refund_notice_begin_io");
+    expect(b.indexOf("insert into public.catering_refund_notice_occurrences")).toBeGreaterThan(b.indexOf("for update"));
+  });
+  it("[GG1] notices_set: the control row FOR UPDATE -> the WHOLE baseline payment set FOR KEY SHARE (ONE ascending statement) -> the batches, each held to that set", () => {
+    const locks = statements(fn("catering_refund_notices_set")).filter((x) => LOCK.test(x));
+    expect(locks).toHaveLength(2);
+    expect(locks[0]).toMatch(/catering_refund_notice_control x where x\.id for update$/);
+    expect(locks[1]).toMatch(/^perform 1 from public\.catering_payments p where p\.id = any\(v_pays\) order by p\.id for key share$/);
+    const b = fn("catering_refund_notices_set");
+    expect(b.indexOf("catering_refund_notice_fanout('set', public.catering_refund_notice_baseline_batch(), v_pays)")).toBeGreaterThan(b.indexOf("for key share"));
+    expect(fn("catering_refund_notice_fanout")).toMatch(/if v_set is distinct from \(p_pays is not null\) then raise exception 'invalid_request'/);
+  });
   it("no B2 body locks a B1 state / mirror / request row, and none takes an unordered multi-row lock", () => {
     for (const f of functions) for (const s of statements(f.body).filter((x) => LOCK.test(x))) {
       // the lease pick names B1 tables in its predicates but locks ONLY the delivery rows (`for update of d`)
