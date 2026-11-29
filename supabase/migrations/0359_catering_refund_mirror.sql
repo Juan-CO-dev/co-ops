@@ -1,5 +1,7 @@
 -- Migration 0359_catering_refund_mirror
 -- AUTHORED 2026-11-28 (refund Part B1, REDESIGN v2, CO CC Fable lead, for CC). NOT YET APPLIED -- GATE CC/JUAN: sim first, then prod on Juan's word.
+-- APPLIED TO SIM 2026-11-28 UTC (schema_migrations version 20261128192652, name '0359_catering_refund_mirror')
+-- APPLIED TO PROD 2026-11-29 UTC (schema_migrations version 20261129045642, name '0359_catering_refund_mirror')
 -- NUMBER: 0359 is claimed for refund Part B1 in co-ops-wt/.mig-claims. This file REPLACES 0359_catering_refund_reconciler
 --   (PR #646, commit 71b7e316), which was applied to the sim only and never reached prod or main.
 -- Plan: PLAN-refundB1v2.md sections 0-11 (revision 3) with section 15 (CC's build rulings T1-T9, binding).
