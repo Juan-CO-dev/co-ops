@@ -6118,7 +6118,7 @@
   "digest.catering.refund.check_before_acting": "Revisa el panel de reembolsos antes de actuar.",
   "digest.catering.refund.check_before_reimbursing": "Revisa el panel de reembolsos antes de devolver el dinero.",
   "digest.catering.refund.check_for_duplicates": "Busca duplicados en el panel de reembolsos antes de actuar.",
-  "digest.catering.refund.check_before_refunding_again": "No hagas otro reembolso por ahora. Revisa el estado de cada reembolso en el panel de reembolsos.",
+  "digest.catering.refund.check_before_refunding_again": "Por ahora, no devuelvas más dinero de ninguna forma. Revisa el estado de cada reembolso en el panel de reembolsos.",
   "digest.catering.refund.confirm_shop": "Confirma en el panel de reembolsos qué tienda debe hacer el seguimiento de cada pedido.",
   "digest.catering.refund.check_before_resubmitting": "No vuelvas a enviar ninguna solicitud por ahora. Revisa el estado de cada solicitud en el panel de reembolsos.",
   "digest.catering.refund.check_before_paying": "Revisa el panel de reembolsos antes de pagar por otra vía.",

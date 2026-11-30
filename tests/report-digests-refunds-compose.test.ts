@@ -310,7 +310,7 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
           reserved_not_sent: "Don't resubmit any request yet. Check each request's status in the refund panel.",
         }
       : {
-          possible_duplicate: "No hagas otro reembolso por ahora. Revisa el estado de cada reembolso en el panel de reembolsos.",
+          possible_duplicate: "Por ahora, no devuelvas más dinero de ninguna forma. Revisa el estado de cada reembolso en el panel de reembolsos.",
           reserved_not_sent: "No vuelvas a enviar ninguna solicitud por ahora. Revisa el estado de cada solicitud en el panel de reembolsos.",
         };
     const kinds = ["possible_duplicate", "reserved_not_sent"] as const;
@@ -318,6 +318,10 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     for (const body of mail(language, live([affected]))) {
       for (const kind of kinds) {
         const summary = translated(`digest.catering.refund.${kind}_${count === 1 ? "one" : "other"}`, count);
+        if (language === "es" && kind === "possible_duplicate") {
+          const line = body.slice(body.indexOf(summary)).split(/[\n<]/, 1)[0];
+          expect(line).not.toContain("No hagas otro reembolso");
+        }
         expect(body).toContain(`${summary} ${actions[kind]}`);
       }
       if (count === 2) expect(body).not.toMatch(/\b(the request|its status|la solicitud|su estado)\b/i);
