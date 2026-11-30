@@ -21,6 +21,7 @@ vi.mock("@/lib/parse-receipts-run", () => ({ runParseReceipts: vi.fn(async () =>
 vi.mock("@/lib/report-digests", () => ({ runDigestTick: vi.fn(async () => boom()) }));
 
 import { audit } from "@/lib/audit";
+import { etCalendarDate } from "@/lib/operational-day";
 import { GET as salesPull } from "@/app/api/cron/toast-sales-pull/route";
 import { GET as salesToday } from "@/app/api/cron/toast-sales-today/route";
 import { GET as cateringScan } from "@/app/api/cron/toast-catering-scan/route";
@@ -48,7 +49,8 @@ describe.each([
     const gate = new Promise<void>((r) => { release = r; });
     vi.mocked(audit).mockImplementation(async (input) => { if (input.action === "cron.failure") await gate; });
     let settled = false;
-    const pending = get(new NextRequest("https://x.test/api/cron/job?date=2026-11-15", { headers: { authorization: "Bearer s" } }))
+    const today = etCalendarDate(new Date().toISOString());
+    const pending = get(new NextRequest(`https://x.test/api/cron/job?date=${today}`, { headers: { authorization: "Bearer s" } }))
       .then((r) => { settled = true; return r; });
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
     expect(vi.mocked(audit)).toHaveBeenCalledWith(expect.objectContaining({ action: "cron.failure" }));
