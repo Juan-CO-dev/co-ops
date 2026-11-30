@@ -24,6 +24,9 @@ import { buildLaborMoneyIO } from "@/lib/report-digests-labor";
 import type { ScheduleReader, ShopSchedule } from "@/lib/report-digests-schedule-shared";
 import { selectAllRows } from "@/lib/supabase-paginate";
 import { refundEventAmounts, type RefundEventRow } from "@/lib/catering/refund-events-shared";
+import { cateringRefundsObserveOn } from "@/lib/catering/refunds-shared";
+import { CATERING_REFUND_ISSUE_KINDS, type CateringRefundIssueFact, type CateringRefundShopFact } from "@/lib/report-digests-refunds-compose";
+import { validReportDate } from "@/lib/report-range";
 import { etCalendarDate } from "@/lib/operational-day";
 import { readNotInToast } from "@/lib/catering/not-in-toast";
 import { resolveRefs } from "@/lib/catering/prep-demand";
@@ -286,12 +289,69 @@ async function loadRefundsYesterday(sb: Sb, y: { startIso: string; endExclusiveI
       .gte("paid_at", y.startIso).lt("paid_at", y.endExclusiveIso).order("id").range(from, to));
 }
 
+async function refundQuoteLocations(sb: Sb, refunds: RefundRow[]) {
+  const ids = [...new Set(refunds.map((row) => row.quote_id))];
+  const locations = new Map<string, string | null>();
+  if (ids.length) {
+    const { data, error } = await sb.from("catering_quotes").select("id, location_id").in("id", ids);
+    if (error) throw new Error(`refund quotes: ${error.message}`);
+    for (const q of (data ?? []) as Array<{ id: string; location_id: string | null }>) locations.set(q.id, q.location_id);
+  }
+  return locations;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const issueKinds = new Set<string>(CATERING_REFUND_ISSUE_KINDS);
+function validIssue(v: unknown): v is CateringRefundIssueFact {
+  return isRecord(v) && typeof v.kind === "string" && issueKinds.has(v.kind) && isCount(v.count) && v.count > 0 &&
+    (v.earlierSuccessDay == null || (typeof v.earlierSuccessDay === "string" && validReportDate(v.earlierSuccessDay)));
+}
+function validShop(v: unknown, allowed: ReadonlySet<string | null>): v is CateringRefundShopFact {
+  return isRecord(v) && (v.locationId === null || typeof v.locationId === "string") && allowed.has(v.locationId) &&
+    isCount(v.chargeEventCount) && isCount(v.chargeEventCents) &&
+    (v.chargeEventCount === 0) === (v.chargeEventCents === 0) && v.chargeEventCount <= v.chargeEventCents &&
+    isCount(v.approximateDateCount) && v.approximateDateCount <= v.chargeEventCount &&
+    Array.isArray(v.issues) && v.issues.length <= issueKinds.size && v.issues.every(validIssue) &&
+    new Set(v.issues.map((i) => i.kind)).size === v.issues.length;
+}
+
+/** The DB chooses the source and computes live facts in the same snapshot. Fail the entire refund section on drift. */
+export async function loadScopedCateringRefunds(sb: Sb, today: string, now: Date, scope: readonly (string | null)[]):
+  Promise<Pick<CateringFacts, "refundsYesterday" | "refundDigest">> {
+  const y = etDayRange(addDays(today, -1));
+  const allowed = new Set(scope);
+  const unavailable: Pick<CateringFacts, "refundsYesterday" | "refundDigest"> = { refundsYesterday: [], refundDigest: { kind: "unavailable" } };
+  try {
+    const { data, error } = await sb.rpc("catering_refund_digest_facts", {
+      p_start: y.startIso, p_end: y.endExclusiveIso, p_as_of: now.toISOString(), p_scope: [...allowed],
+    });
+    if (error || !isRecord(data) || data.version !== 2 || data.source !== "charge_events" ||
+        typeof data.checkedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(data.checkedAt) ||
+        !validReportDate(data.checkedAt.slice(0, 10)) || !Number.isFinite(Date.parse(data.checkedAt)) ||
+        !isRecord(data.coverage) || typeof data.coverage.noticesOn !== "boolean") return unavailable;
+    const observation = data.coverage.observation;
+    if (observation !== "paused" && observation !== "limited" && observation !== "active") return unavailable;
+    if (Array.isArray(data.shops) && data.shops.length === allowed.size &&
+        data.shops.every((s): s is CateringRefundShopFact => validShop(s, allowed)) &&
+        new Set(data.shops.map((s) => s.locationId)).size === allowed.size) {
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, coverage: {
+        observation: cateringRefundsObserveOn(process.env) ? observation : "paused",
+        noticesOn: data.coverage.noticesOn,
+      } } };
+    }
+  } catch {
+    // Transport failures must still allow the rest of the catering email to compose.
+  }
+  return unavailable;
+}
+
 /**
  * `opts.schedule` (digests round 3, PR 2): the run's one schedule reader. Every active shop's published schedule for
  * [today, tomorrow] is read in parallel with everything below (nothing waits on it; the reader never throws) and
  * lands in `schedule` by shop id. No reader = no `schedule` key (no staffing line at all).
  */
-export async function loadCateringFacts(sb: Sb, today: string, now: Date, opts: { schedule?: ScheduleReader } = {}): Promise<CateringFacts> {
+export async function loadCateringFacts(sb: Sb, today: string, now: Date, opts: { schedule?: ScheduleReader; refundsLoadedPerRecipient?: boolean } = {}): Promise<CateringFacts> {
   const activeShops = await selectAllRows<{ id: string }>((from, to) =>
     sb.from("locations").select("id").eq("active", true).order("id").range(from, to));
   const reader = opts.schedule;
@@ -358,15 +418,9 @@ export async function loadCateringFacts(sb: Sb, today: string, now: Date, opts: 
       sb.from("catering_quotes").select("id, location_id, total_cents").gte("sent_at", y.startIso).lt("sent_at", y.endExclusiveIso).order("id").range(from, to)),
     selectAllRows<{ id: string; location_id: string; expires_at: string | null }>((from, to) =>
       sb.from("catering_quotes").select("id, location_id, expires_at").eq("status", "sent").is("superseded_at", null).order("id").range(from, to)),
-    loadRefundsYesterday(sb, y),
+    opts.refundsLoadedPerRecipient ? [] : loadRefundsYesterday(sb, y),
   ]);
-  const refundQuoteIds = [...new Set(refunds.map((r) => r.quote_id))];
-  const refundLoc = new Map<string, string>();
-  if (refundQuoteIds.length > 0) {
-    const { data, error } = await sb.from("catering_quotes").select("id, location_id").in("id", refundQuoteIds);
-    if (error) throw new Error(`refund quotes: ${error.message}`);
-    for (const q of (data ?? []) as Array<{ id: string; location_id: string }>) refundLoc.set(q.id, q.location_id);
-  }
+  const refundLoc = await refundQuoteLocations(sb, refunds);
 
   const facts: CateringLeadFact[] = [...leads.values()].map((l) => {
     const q = accepted.get(l.id);
@@ -622,12 +676,13 @@ export async function alertDigestProblem(sb: Sb, a: DigestAlert, now: Date): Pro
   }
 }
 
-function buildIO(now: Date): DigestIO {
+export function buildIO(now: Date): DigestIO {
   const sb = getServiceRoleClient();
   // ONE schedule reader per run, shared by the shop and the catering loaders (S6): it memoizes by company and
   // window, so a window is read once however many shops, recipients and digests need it.
   const schedule = createScheduleReader(sb);
   const laborMoney = buildLaborMoneyIO();
+  const refundsLoadedPerRecipient = process.env.CATERING_REFUND_DIGEST === "1";
   return {
     now,
     baseUrl: appUrl(),
@@ -637,7 +692,10 @@ function buildIO(now: Date): DigestIO {
     sendLog: (days) => loadSendLog(sb, days),
     finalizedClosings: (days) => loadFinalizedClosings(sb, days),
     shopFacts: (location, day, onSource) => loadShopDayFacts(sb, location, day, now, { schedule, onSource }),
-    cateringFacts: (today) => loadCateringFacts(sb, today, now, { schedule }),
+    cateringFacts: (today) => loadCateringFacts(sb, today, now, { schedule, refundsLoadedPerRecipient }),
+    ...(refundsLoadedPerRecipient ? {
+      cateringRefunds: (today: string, scope: readonly (string | null)[]) => loadScopedCateringRefunds(sb, today, now, scope),
+    } : {}),
     store: supabaseSendStore(sb),
     sendEmail: (m) => sendEmail({ ...m, from: teamFrom() }),
     sha: (content) => createHash("sha256").update(content).digest("hex"),

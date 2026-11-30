@@ -180,7 +180,7 @@ const mainRefundedBody = (f, i) => capture(`update public.catering_payments set 
     get diagnostics n = row_count; r := jsonb_build_object('rows', n);`, 'n bigint;');
 
 /** The stand-ins the fixture creates at a stage: both at 0359, only B3 at 0362 (the real b2_ready is 0362's). */
-export const standInsFor = stage => (stage === '0362' ? ['b3'] : ['b2', 'b3']);
+export const standInsFor = stage => (stage === '0364' ? [] : stage === '0362' ? ['b3'] : ['b2', 'b3']);
 export function fixtureSQL(f, stage = '0359') {
   return `begin;
     insert into public.locations(id,name,code,type,active) values(${q(f.shop)},${q(f.tag)},${q(f.tag)},'permanent',true);
@@ -224,7 +224,7 @@ const B2_CLEANUP = P => `alter table public.catering_refund_notices disable trig
     do $inst$ begin if not public.catering_refund_notices_installed() then raise exception 'cleanup: 0362 installed() is false'; end if; end $inst$;`;
 /** Stage 0362: 0362's definitions, fingerprinted (start / after the cleanup must agree). */
 export const B2_DEFS_SQL = `select coalesce(md5(string_agg(p.proname || '(' || oidvectortypes(p.proargtypes) || '):' || md5(p.prosrc), '|' order by 1)), '') as defs
-  from pg_proc p where p.pronamespace = 'public'::regnamespace and (p.proname like 'catering\\_refund\\_notice%' or p.proname = 'catering_refund_b2_ready')`;
+  from pg_proc p where p.pronamespace = 'public'::regnamespace and (p.proname like 'catering\\_refund\\_notice%' or p.proname in ('catering_refund_b2_ready','catering_refund_b3_ready','catering_refund_digest_facts'))`;
 /** The armed-25-hours-ago request rows of steps 3b / 4b (an INSERT: the write-once guard governs UPDATEs only). */
 const preArmedSQL = (f, i, id) => `begin;
   insert into public.catering_refund_requests(id,payment_id,quote_id,location_id,client_token,amount_cents,reason_code,trigger_kind,requested_by,status,attempts,
@@ -250,9 +250,9 @@ const RESTORE_OBSERVATION = `update public.catering_refund_observation set trans
 export function cleanupSQL(f, stage = '0359') {
   const P = pArr(f);
   return `begin;
-    ${stage === '0362' ? B2_CONTROL : ''}
+    ${stage !== '0359' ? B2_CONTROL : ''}
     ${PARENT_LOCKS(f, P)}
-    ${stage === '0362' ? B2_CLEANUP(P) : ''}
+    ${stage !== '0359' ? B2_CLEANUP(P) : ''}
     delete from public.catering_refund_observed where payment_id = any(${P});
     delete from public.catering_refund_payment_state where payment_id = any(${P});
     delete from public.catering_refund_requests where payment_id = any(${P});
@@ -266,7 +266,7 @@ export function cleanupSQL(f, stage = '0359') {
     delete from public.users where id = ${q(f.owner)};
     delete from public.locations where id = ${q(f.shop)};
     ${f.created.map(x => `drop function if exists public.catering_refund_${x}_ready();`).join(' ')}
-    ${stage === '0362' && f.opened ? 'select public.catering_refund_notices_set(false);' : ''}
+    ${stage !== '0359' && f.opened ? 'select public.catering_refund_notices_set(false);' : ''}
     ${RESTORE_OBSERVATION};
     commit;`;
 }
@@ -285,8 +285,8 @@ export function leftoverSQL(f, stage = '0359') {
     + (select count(*) from public.users where id = ${q(f.owner)})::int
     + (select count(*) from public.locations where id = ${q(f.shop)})::int as leftovers,
     (select count(*) from public.catering_refund_payment_state)::int + (select count(*) from public.catering_refund_observed)::int as b1_rows_anywhere,
-    ${stage === '0362'
-      ? `(to_regprocedure('public.catering_refund_b3_ready()') is not null) as stand_ins_left,
+    ${stage !== '0359'
+      ? `(${stage === '0364' ? 'not public.catering_refund_b3_ready()' : "to_regprocedure('public.catering_refund_b3_ready()') is not null"}) as stand_ins_left,
     (public.catering_refund_notices_installed() and not (select notices_on from public.catering_refund_notice_control)) as b2_intact_off,
     ((select count(*) from public.catering_refund_notice_occurrences where payment_id = any(${P}))
       + (select count(*) from public.catering_refund_notices where payment_id = any(${P})))::int as b2_rows,`
@@ -318,8 +318,8 @@ export async function preflight(query, stage = '0359') {
       ${OBSERVATION_PRISTINE} as observation_pristine,
       (select count(*) from public.catering_refund_payment_state)::int as state_rows,
       (select count(*) from public.catering_refund_observed)::int as mirror_rows,
-      ${stage === '0362'
-        ? `(to_regprocedure('public.catering_refund_b3_ready()') is null
+      ${stage !== '0359'
+        ? `(${stage === '0364' ? 'public.catering_refund_b3_ready()' : "to_regprocedure('public.catering_refund_b3_ready()') is null"}
             and to_regprocedure('public.catering_refund_b2_ready()') is not null
             and (select p.proowner from pg_proc p where p.oid = to_regprocedure('public.catering_refund_b2_ready()'))
               = (select p.proowner from pg_proc p where p.oid = 'public.catering_refund_parts_ready()'::regprocedure)
@@ -340,7 +340,7 @@ export async function preflight(query, stage = '0359') {
   assert.equal(r.worker_ok, true, 'service_role cannot execute the worker surface'); assert.equal(r.operator_ok, true, 'the operator statement is missing');
   assert.equal(r.observation_pristine, true, 'the observation row is not in its install state (observation was used here): this proof only runs on a sim that never recorded ON');
   assert.equal(r.state_rows + r.mirror_rows, 0, 'B1 state or mirror rows exist: the bulk stamps would touch rows this proof did not create');
-  assert.equal(r.stand_ins_free, true, stage === '0362'
+  assert.equal(r.stand_ins_free, true, stage === '0364' ? '0364 requires both intact real parts, notices OFF and empty B2 fixtures' : stage !== '0359'
     ? 'stage 0362 needs the REAL catering_refund_b2_ready (0362 installed and intact, owned by F4\'s owner), notices recorded OFF, no B2 row, and NO catering_refund_b3_ready'
     : 'catering_refund_b2_ready / _b3_ready exist: B2 / B3 are installed or a stand-in was left behind');
   assert.equal(r.not_cleanable, '', `the cleanup could not delete from: ${r.not_cleanable}`);
@@ -363,7 +363,7 @@ export async function fixturePreflight(query) {
 const one = async (query, sql) => (await query(sql))[0];
 export async function runProof(query, { log = console.log, selfTest = false, stage = '0359' } = {}) {
   await preflight(query, stage);
-  const defsAtStart = stage === '0362' ? (await query(B2_DEFS_SQL))[0]?.defs : null;
+  const defsAtStart = stage !== '0359' ? (await query(B2_DEFS_SQL))[0]?.defs : null;
   await fixturePreflight(query);
   const f = fixture();
   log(`FIXTURE ${JSON.stringify(f)}`);
@@ -390,12 +390,12 @@ export async function runProof(query, { log = console.log, selfTest = false, sta
   const noDeadlock = x => { for (const side of [x.holder, x.racer]) assert.ok(side?.err === undefined || side?.state !== '40P01', `no session may be aborted by a deadlock (40P01): ${JSON.stringify(side)?.slice(0, 300)}`); };
   let fixtureMade = false;
   try {
-    if (stage === '0362') {
+    if (stage !== '0359') {
       // [O3-15] the gate opens BEFORE any fixture row exists, so its baseline writes nothing that blocks the cleanup
       await step('stage 0362: notices recorded ON by the REAL operator statement; its baseline wrote no B2 row', async () => { await raw(OPEN_NOTICES_SQL); f.opened = true; return 'opened'; });
       if (!f.opened) throw new Error('stage 0362: the gate could not be opened');
     }
-    await step(`fixture (committed, synthetic, tagged; ${stage === '0362' ? 'the B3 stand-in only, B2 real' : 'B2 / B3 stand-ins'})`, async () => {
+    await step(`fixture (committed, synthetic, tagged; ${stage === '0364' ? 'real B2 and B3' : stage === '0362' ? 'the B3 stand-in only, B2 real' : 'B2 / B3 stand-ins'})`, async () => {
       await raw(fixtureSQL(f, stage)); fixtureMade = true; f.standIns = true; f.created = standInsFor(stage); return f.tag;
     });
     if (!fixtureMade) throw new Error('no fixture');
@@ -596,11 +596,11 @@ export async function runProof(query, { log = console.log, selfTest = false, sta
       assert.equal(s.b1_rows_anywhere, 0, 'B1 state / mirror rows left on the project');
       assert.equal(s.stand_ins_left, false, 'a stand-in this run created is left');
       assert.equal(s.observation_pristine, true, 'the observation row is not back to its install state');
-      if (stage === '0362') {
+      if (stage !== '0359') {
         assert.equal(s.b2_intact_off, true, 'stage 0362: 0362 is not installed-and-intact with notices OFF after the cleanup');
         assert.equal(s.b2_rows, 0, 'stage 0362: B2 rows left on the fixture payments');
         assert.equal((await query(B2_DEFS_SQL))[0]?.defs, defsAtStart, 'stage 0362: 0362\'s definitions moved during the run');
-        return 'leftovers=0, b1_rows=0, stand_ins (B3) dropped, observation=install state, B2 intact + OFF, B2 rows=0, 0362 definitions unchanged';
+        return 'leftovers=0, b1_rows=0, observation=install state, B2 intact + OFF, definitions preserved';
       }
       return 'leftovers=0, b1_rows=0, stand_ins=0, observation=install state';
     });
@@ -613,7 +613,7 @@ export async function runProof(query, { log = console.log, selfTest = false, sta
 
 /** OFFLINE: the same fixture, statements and committed outcomes on PGlite (the harness's real 0357 -> 0358 -> 0359). */
 export async function selfTest(log = console.log, stage = '0359') {
-  if (stage === '0362') process.env.REFUND_HARNESS_STAGE = '0362';
+  if (stage !== '0359') process.env.REFUND_HARNESS_STAGE = stage;
   const H = await import('../sql-harness-0359-lib.mjs');
   const db = await H.base();
   await db.exec(`alter table public.users add column pin_hash text not null;
@@ -627,7 +627,7 @@ export async function selfTest(log = console.log, stage = '0359') {
 export async function main(argv = process.argv.slice(2)) {
   const at = argv.indexOf('--stage');
   const stage = at > -1 ? argv[at + 1] : '0359';
-  if (stage !== '0359' && stage !== '0362') throw new Error('--stage must be 0359 or 0362');
+  if (!['0359','0362','0364'].includes(stage)) throw new Error('--stage must be 0359, 0362 or 0364');
   const args = at > -1 ? argv.filter((_, i) => i !== at && i !== at + 1) : argv;
   if (args.length === 1 && args[0] === '--self-test') return selfTest(console.log, stage);
   const ref = projectRef(args, true); // SIM ONLY: refuses prod and every other ref

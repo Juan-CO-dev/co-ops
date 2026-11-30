@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: () => { throw new Error("no live client in tests"); } }));
-import { loadCateringFacts } from "@/lib/report-digests";
+import { createHash } from "node:crypto";
+const { serviceClient } = vi.hoisted(() => ({ serviceClient: vi.fn() }));
+vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: serviceClient }));
+import { buildIO, loadCateringFacts, loadScopedCateringRefunds } from "@/lib/report-digests";
+import { renderCateringDigest } from "@/lib/report-digests-compose";
 
 // W26/B140 (review r1): the daily catering digest reports every refund EVENT on the day it
 // happened, at what THAT refund gave back (catering_payment_refund_events, migration 0333) —
@@ -8,6 +11,7 @@ import { loadCateringFacts } from "@/lib/report-digests";
 type Row = Record<string, unknown>;
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 function fakeSb(tables: Record<string, Row[]>, opts: { refundTableMissing?: string } = {}) {
+  const calls: unknown[][] = [];
   const selects: Array<{ table: string; columns: string; filters: string[] }> = [];
   const from = (table: string) => {
     let rows = [...(tables[table] ?? [])];
@@ -29,10 +33,18 @@ function fakeSb(tables: Record<string, Row[]>, opts: { refundTableMissing?: stri
       then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
         Promise.resolve(missing ? { data: null, error: { code: opts.refundTableMissing, message: "relation catering_payment_refund_events does not exist" } } : { data: rows, error: null }).then(resolve, reject),
     };
-    return q;
+    const traced: Record<string, unknown> = {};
+    for (const [name, method] of Object.entries(q)) {
+      traced[name] = (...args: unknown[]) => {
+        if (name !== "then") calls.push([table, name, ...args]);
+        const result = (method as (...params: unknown[]) => unknown)(...args);
+        return result === q ? traced : result;
+      };
+    }
+    return traced;
   };
-  const rpc = () => { const r = { data: [], error: null }; const b: Record<string, unknown> = { then: (res: (v: unknown) => unknown) => Promise.resolve(r).then(res), range: () => b, order: () => b }; return b; };
-  return { selects, sb: { from, rpc } as never };
+  const rpc = (...args: unknown[]) => { calls.push(["rpc", ...args]); const r = { data: [], error: null }; const b: Record<string, unknown> = { then: (res: (v: unknown) => unknown) => Promise.resolve(r).then(res), range: () => b, order: () => b }; return b; };
+  return { calls, selects, sb: { from, rpc } as never };
 }
 // One $100 payment (p1): $10 refunded Tuesday 11-10, the remaining $90 Wednesday 11-11 (the
 // row flipped to refunded Wednesday). A second payment (p2, $50) refunded whole Wednesday.
@@ -56,6 +68,33 @@ const tables = (eventsOrder: "in_order" | "reversed" = "in_order") => {
 };
 
 describe("catering digest refunds (W26/B140)", () => {
+  // Snapshot recorded from local main 776c03cb (loader, translations and both renderers).
+  it.each([undefined, "42P01"])("OFF matches pinned main for facts, ordered calls and mail (missing table %s)", async (refundTableMissing) => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+    vi.stubEnv("CATERING_REFUND_DIGEST", "");
+    vi.stubEnv("CATERING_REFUNDS", "1");
+    try {
+      const { sb, calls } = fakeSb({
+        ...tables(),
+        catering_refund_observed: [{ payment_id: "p1", status: "failed" }],
+        catering_refund_notice_occurrences: [{ payment_id: "p1", kind: "staff_reversal" }],
+        catering_refund_notices: [{ payment_id: "p2", state: "suppressed" }],
+      }, { refundTableMissing });
+      // The pinned main snapshot uses the directly invoked loader. The runner
+      // also supplies a schedule reader; verify its extra queries separately.
+      const facts = await loadCateringFacts(sb, "2026-11-12", new Date("2026-11-12T12:00:00Z"));
+      const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+      const scope = { locations: [{ id: A, name: "Shop A" }], includeUnassigned: false };
+      const mail = (["en", "es"] as const).map((language) => {
+        const result = renderCateringDigest(facts, scope, { language, baseUrl: "https://ops.example.test" });
+        return { language, html: sha(result.html), text: sha(result.text) };
+      });
+      expect(calls.some(([table, name]) => table === "rpc" && name === "catering_refund_digest_facts")).toBe(false);
+      expect({ facts, calls, mail }).toMatchSnapshot();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("a $10 partial refund Tuesday is reported in Wednesday's digest as $10", async () => {
     const { sb } = fakeSb(tables());
     const facts = await loadCateringFacts(sb, "2026-11-11", new Date("2026-11-11T12:00:00Z"));
@@ -90,5 +129,80 @@ describe("catering digest refunds (W26/B140)", () => {
     const { sb } = fakeSb(t);
     const facts = await loadCateringFacts(sb, "2026-11-12", new Date("2026-11-12T12:00:00Z"));
     expect(facts.refundsYesterday).toEqual([{ locationId: A, amountCents: 9000 }]);
+  });
+});
+
+describe("B3 scoped refund reader (transport fixture)", () => {
+  const shop = { locationId: A, chargeEventCount: 1, chargeEventCents: 250, approximateDateCount: 0, issues: [] };
+  const now = new Date("2026-11-12T12:00:00Z");
+  const unavailable = { refundsYesterday: [], refundDigest: { kind: "unavailable" } };
+  function client(result: unknown, throws = false) {
+    const rpc = vi.fn(async () => {
+      if (throws) throw new Error("connection lost");
+      return result;
+    });
+    const fake = fakeSb(tables());
+    const sb = { ...fake.sb as object, rpc } as never;
+    return { sb, rpc, selects: fake.selects };
+  }
+  const coverage = { observation: "paused", noticesOn: false };
+  const payload = { version: 2, source: "charge_events", checkedAt: now.toISOString(), coverage, shops: [shop] };
+  it.each([
+    ["2026-03-09", "2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z"],
+    ["2026-11-02", "2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"],
+  ])("reads one snapshot between independent ET midnights on %s", async (today, start, end) => {
+    const { sb, rpc, selects } = client({ data: payload, error: null });
+    const facts = await loadScopedCateringRefunds(sb, today, now, [A, A]);
+    expect(rpc.mock.calls).toEqual([["catering_refund_digest_facts", { p_start: start, p_end: end, p_as_of: now.toISOString(), p_scope: [A] }]]);
+    expect(selects).toEqual([]);
+    expect(facts).toEqual({ refundsYesterday: [], refundDigest: { kind: "live", shops: [shop], coverage } });
+  });
+  it.each([
+    { ...payload, version: 1 }, { ...payload, source: "recovering" }, { ...payload, checkedAt: "bad" },
+    { ...payload, shops: [] }, { ...payload, shops: [shop, shop] }, { ...payload, shops: [{ ...shop, locationId: null }] },
+    { ...payload, shops: [{ ...shop, issues: [{ kind: "future_issue", count: 1 }] }] },
+    { ...payload, shops: [{ ...shop, chargeEventCents: Number.MAX_SAFE_INTEGER + 1 }] },
+    { ...payload, shops: [{ ...shop, chargeEventCents: 0 }] },
+    { ...payload, shops: [{ ...shop, approximateDateCount: 2 }] },
+    { ...payload, shops: [{ ...shop, issues: [{ kind: "failed", count: 1, earlierSuccessDay: "2026-02-29" }] }] },
+    { result: "refund_digest_not_installed" },
+  ])("discards the whole refund section on contract drift %#", async (data) => {
+    const { sb, selects } = client({ data, error: null });
+    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable);
+    expect(selects).toEqual([]);
+  });
+  it("the runner uses legacy refund facts with the digest OFF even when creates and observation are ON", async () => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+    vi.stubEnv("CATERING_REFUNDS", "1");
+    vi.stubEnv("CATERING_REFUNDS_OBSERVE", "1");
+    vi.stubEnv("CATERING_REFUND_DIGEST", "");
+    try {
+      const { sb, calls } = fakeSb(tables());
+      serviceClient.mockReturnValue(sb);
+      const io = buildIO(now);
+      expect(io.cateringRefunds).toBeUndefined();
+      expect((await io.cateringFacts("2026-11-12")).refundsYesterday).toEqual([
+        { locationId: A, amountCents: 9000 }, { locationId: A, amountCents: 5000 },
+      ]);
+      expect(calls.flat()).not.toContain("catering_refund_digest_facts");
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("the independent digest switch selects 0364 even with creates OFF; a missing RPC has no legacy fallback", async () => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+    vi.stubEnv("CATERING_REFUND_DIGEST", "1");
+    vi.stubEnv("CATERING_REFUNDS", "");
+    try {
+      const { sb, rpc, selects } = client({ data: null, error: { code: "PGRST202" } });
+      serviceClient.mockReturnValue(sb);
+      const io = buildIO(now);
+      expect(await io.cateringRefunds!("2026-11-12", [A])).toEqual(unavailable);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(selects).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([false, true])("reports the section unavailable on RPC failure (throws %s)", async (throws) => {
+    const { sb, selects } = client({ data: null, error: { code: "PGRST202" } }, throws);
+    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable);
+    expect(selects).toEqual([]);
   });
 });

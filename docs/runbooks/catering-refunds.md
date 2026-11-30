@@ -15,7 +15,7 @@ Part B1 adds a second switch, `CATERING_REFUNDS_OBSERVE=1`, also unset everywher
 | Round 2, Part A | GM and AGM may refund, at a shop they belong to | 0358, APPLIED TO SIM 2026-11-26 UTC (version 20261126055240); APPLIED TO PROD 2026-11-27 UTC (version 20261127204650) |
 | Part B1 (this runbook's PR) | The Stripe mirror: figures read from Stripe, one send per press, staff resolve an unconfirmed send | 0359, NOT YET APPLIED (sim first, then prod on Juan's word; see "Part B1: the Stripe mirror (0359)") |
 | Part B2 (this runbook's B2 PR) | Customer refund receipts and staff refund notices (failed / canceled refunds included) | 0362, NOT YET APPLIED (sim first, then prod on Juan's word; see "Part B2: customer and staff refund email (0362)") |
-| Part B3 | The digest's refund lines | Pending. A create stays refused by the database until B2 and B3 are merged and applied. |
+| Part B3 | Catering refund figures and staff follow-up in the daily digest | 0364 authored. Independent digest switch ships OFF. |
 
 ## Who may refund
 
@@ -444,7 +444,17 @@ fingerprint (a non-secret hash, never the key).
 Plan `PLAN-refundB23.md` revision 3 section 2, under CC's build rulings BB0-BB11 and Juan's two answers of 2026-11-29:
 **Q1: no automatic customer email when a refund fails or is canceled after the receipt went; staff are told to
 contact the customer. Q2: ONE reply-to address for both shops (`CATERING_REFUND_REPLY_TO`, a `refund@` mailbox).**
-Part B3 (the digest) is a separate PR. Migration 0363 is the independent hotfix in PR #654.
+Part B3 (the digest, 0364) follows 0362. The 0363 sweep hotfix is independent.
+
+### Daily staff refund digest (B3, 0364)
+
+Install 0364 after 0359 and the accepted 0362 round 4. Juan controls activation of the independent server switch `CATERING_REFUND_DIGEST=1`. Unsetting it immediately restores the existing reporting path on the next run. The refund-create and notice switches have their own gates.
+
+Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Staff should check the app refund panel before paying another way.
+
+Observed statuses can miss changes between scans or while notices are off. A failure or cancellation appears on its observed edge day. Another successful refund on the same payment calls for verification before reimbursement. Recent successful app requests with a baseline receipt decision appear on the decision day. Older baseline decisions share one coverage count. Dates for baseline receipts are the occurrence creation time, since those rows carry no observed_at. Open reservations and delivery obligations reflect the database snapshot at the check.
+
+The current quote determines the shop. An occurrence with an empty or mismatched shop contributes one standing attribution count until the shop agrees for recipients authorized for that quote. Empty scope returns zero shops. Only an all-shop recipient includes unassigned quotes. Integrity, scope or transport failures show “Refund figures unavailable.” All other digest sections continue normally.
 
 ### B2.1 The switches (all must be open for anything to be sent)
 
@@ -580,7 +590,7 @@ For an address-change staff item, the 72 hours start at its first lease and appl
 | # | Who | Step | What Juan checks |
 |---|---|---|---|
 | 1 | CC (Juan's word) | 0362 to prod, stamped; the B2 PR merged | the inventory's Notices section: installed, OFF, zero rows |
-| 2 | CC (Juan's word) | B3 migration to prod, stamped; the B3 PR merged (Part B3) | `parts_ready()` still false (notices OFF) |
+| 2 | CC (Juan's word) | 0364 to prod, stamped; the B3 PR merged (Part B3) | `parts_ready()` still false (notices OFF) |
 | 3 | Juan (env; CC sets on his word) | `EMAIL_FROM` (the verified domain); `EMAIL_FROM_TEAM`; **`CATERING_REFUND_REPLY_TO` = the ONE `refund@` address for both shops: CC confirms the exact address with Juan first; no address lives in the repo**; `CATERING_REFUND_EMAIL_ALLOWLIST` (an explicit list first, `*` later); `CATERING_REFUND_STAFF_EMAIL=1`; `PORTAL_MAGIC_LINK_ALLOWLIST`; `digest_delivery_mode = live` | each value's LENGTH (never the value); the inventory says "A reply-to address is set" |
 | 4 | Juan (live switch) | `CATERING_REFUNDS=1` | the panel shows; creates answer "not activated yet"; the notices cron answers `notices_not_recorded` |
 | 5 | CC (Juan's word) | **First prove the provider key** with one NON-refund send from the same deployment (a staff password-reset or digest test to Juan's own address): a wrong or restricted key would make every first refund notice a definite refusal (`send_failed`, final). Then `select public.catering_refund_notices_set(true);` | the key proof was accepted; the baseline counts look like the mirror's refund count (one statement, however many refunds: it baselines in batches until none is left); running it again prints `unchanged` |

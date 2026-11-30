@@ -318,9 +318,13 @@ group("b2_ready_false_until_recorded_on / parts_ready_follows_b2_and_b3", async 
   eq(await ready(), { b2: false, parts: false }, "installed, notices OFF: b2_ready false");
   await noticesSet(db, true);
   eq((await ready()).b2, true, "notices recorded ON: b2_ready true");
-  eq((await ready()).parts, false, "…parts_ready still false (no B3)");
-  await db.exec("create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$");
-  eq((await ready()).parts, true, "B3 stand-in true: parts_ready true");
+  if (process.env.REFUND_HARNESS_STAGE === "0364") {
+    eq((await ready()).parts, true, "both real parts ready");
+  } else {
+    eq((await ready()).parts, false, "…parts_ready still false (no B3)");
+    await db.exec("create function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select true $$");
+    eq((await ready()).parts, true, "B3 stand-in true: parts_ready true");
+  }
   await noticesSet(db, false);
   eq(await ready(), { b2: false, parts: false }, "notices recorded OFF again: both false (creates answer refunds_not_activated)");
   await noticesSet(db, true);
@@ -3136,6 +3140,12 @@ group("kk7_duplicate_destination_siblings", async (db) => {
 // @@GROUPS-END@@
 
 // ── the dispatch ────────────────────────────────────────────────────────────────────────────────────────────
+const stageAt = process.argv.indexOf("--stage");
+if (stageAt !== -1) {
+  const stage = process.argv[stageAt + 1];
+  if (stage !== "0362" && stage !== "0364") throw new Error("--stage must be 0362 or 0364");
+  process.env.REFUND_HARNESS_STAGE = stage;
+}
 const onlyAt = process.argv.indexOf("--only");
 const only = onlyAt > -1 ? process.argv[onlyAt + 1] : null;
 const picked = GROUPS.filter((g) => !only || g.name.includes(only));
@@ -3162,4 +3172,4 @@ ${e.stack}`);
 }
 console.log(`0362 harness: ${picked.length} groups, ${checks} checks run, ${failures} failed${failedGroups.length ? ` (groups: ${failedGroups.join(", ")})` : ""}`);
 if (failures || picked.length === 0) process.exitCode = 1;
-else console.log(`PASS 0362: ${checks} checks in ${picked.length} groups (PGlite, one fresh database per group, the REAL 0357 -> 0358 -> 0359 -> 0362)`);
+else console.log(`PASS 0362: ${checks} checks in ${picked.length} groups (PGlite, one fresh database per group, the REAL 0357 -> 0358 -> 0359 -> 0362${process.env.REFUND_HARNESS_STAGE === "0364" ? " -> 0364, STAGE 0364" : ""})`);

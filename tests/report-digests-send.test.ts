@@ -255,6 +255,18 @@ describe("03:00 ET fallback", () => {
 });
 
 describe("catering morning digest", () => {
+  it("shares one refund read only among recipients with the same permitted shop set", async () => {
+    const at = makeIO({ now: "2026-10-07T11:00:00Z" });
+    const scopes: Array<readonly (string | null)[]> = [];
+    at.io.cateringRefunds = async (day, scope) => {
+      expect(day).toBe(DAY);
+      scopes.push(scope);
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: [], coverage: { observation: "paused", noticesOn: false } } };
+    };
+    await runDigestTickWith(at.io);
+    expect(scopes).toHaveLength(3);
+    expect(scopes).toEqual(expect.arrayContaining([[A.id], [B.id], [A.id, B.id, null]]));
+  });
   it("goes out at the setting to Keith (no email → logged skip), each GM for their shop, and level 8+", async () => {
     const before = makeIO({ now: "2026-10-07T10:59:00Z" });
     await runDigestTickWith(before.io);
