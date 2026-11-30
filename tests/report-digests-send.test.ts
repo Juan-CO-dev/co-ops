@@ -261,7 +261,7 @@ describe("catering morning digest", () => {
     at.io.cateringRefunds = async (day, scope) => {
       expect(day).toBe(DAY);
       scopes.push(scope);
-      return { refundsYesterday: [], refundDigest: { kind: "live", shops: [], coverage: { observation: "paused", noticesOn: false } } };
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: [], panelAvailable: false, coverage: { observation: "paused", noticesOn: false } } };
     };
     await runDigestTickWith(at.io);
     expect(scopes).toHaveLength(3);

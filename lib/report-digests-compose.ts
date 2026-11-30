@@ -525,6 +525,7 @@ export function composeCateringSections(
   // does not hold it gets the plain board, as the section does (fix round 1, A2).
   const leadHref = (l: CateringLeadFact) => digestLink(ctx, { to: "pipeline", lead: l.id, leadShop: l.locationId }, { to: "pipeline" });
   const quotesHref = digestLink(ctx, { to: "quotes" });
+  const refundHref = f.refundDigest?.kind === "live" && f.refundDigest.panelAvailable ? quotesHref : null;
   /** The day's catering slice of Sales for this shop (ezCater ↔ Toast, the pipeline split), else the board. */
   const salesCateringHref = (shopId: string | null, day: string) =>
     shopId === null ? pipeline : digestLink(ctx, { to: "sales_catering", location: shopId, day }, { to: "pipeline" });
@@ -607,7 +608,7 @@ export function composeCateringSections(
     const refundGroups = new Map<string, DigestLine[]>();
     const refundShop = refundShops?.get(shop.id);
     if (refundShop && f.refundDigest?.kind === "live") {
-      for (const line of cateringRefundLines(refundShop, language, quotesHref, f.refundDigest.coverage)) {
+      for (const line of cateringRefundLines(refundShop, language, refundHref, f.refundDigest.coverage, f.refundDigest.panelAvailable)) {
         const group = refundGroups.get(line.label);
         if (group) group.push(line);
         else refundGroups.set(line.label, [line]);
@@ -775,7 +776,7 @@ export function composeCateringSections(
     const drafts: SectionDraft[] = [
       { title: `${shop.name} · ${t("digest.catering.yesterday", { date: formatDateLabel(yesterday, language) })}`, lines: y, href: salesCateringHref(shop.id, yesterday) },
       ...Array.from(refundGroups, ([label, lines]) => ({
-        title: `${shop.name} · ${label}`, lines, cap: lines.length, href: quotesHref,
+        title: `${shop.name} · ${label}`, lines, cap: lines.length, href: refundHref,
       })),
       { title: `${shop.name} · ${t("digest.catering.today", { date: formatDateLabel(f.today, language) })}`, lines: outlook(f.today, "digest.catering.none_today", "digest.catering.today_label"), href: bookedHref(shop.id, f.today) },
       { title: `${shop.name} · ${t("digest.catering.tomorrow", { date: formatDateLabel(tomorrow, language) })}`, lines: outlook(tomorrow, "digest.catering.none_tomorrow", "digest.catering.tomorrow_label"), href: bookedHref(shop.id, tomorrow) },

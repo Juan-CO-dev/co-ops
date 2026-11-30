@@ -51,6 +51,23 @@ const INFORMATIONAL_KINDS: ReadonlySet<CateringRefundIssueKind> = new Set([
 export const CATERING_REFUND_ISSUE_KINDS = [...COVERAGE_ISSUES, ...DATED_STATUSES, ...DATED_NOTICES, ...CURRENT_WORK] as const;
 export type CateringRefundIssueKind = (typeof CATERING_REFUND_ISSUE_KINDS)[number];
 
+const PANEL_ACTIONS: Partial<Record<CateringRefundIssueKind, TranslationKey>> = {
+  failed: "digest.catering.refund.check_failed",
+  canceled: "digest.catering.refund.check_failed",
+  failed_same_order_success: "digest.catering.refund.verify_order",
+  canceled_same_order_success: "digest.catering.refund.verify_order",
+  requires_action: "digest.catering.refund.check_before_acting",
+  current_requires_action: "digest.catering.refund.check_before_acting",
+  mirror_discovery: "digest.catering.refund.check_before_acting",
+  check_current_status: "digest.catering.refund.check_before_reimbursing",
+  current_status_unknown: "digest.catering.refund.check_before_reimbursing",
+  late_after_release: "digest.catering.refund.check_for_duplicates",
+  possible_duplicate: "digest.catering.refund.check_before_refunding_again",
+  attribution_unproven: "digest.catering.refund.confirm_shop",
+  reserved_not_sent: "digest.catering.refund.check_before_resubmitting",
+  verification_unresolved: "digest.catering.refund.check_before_paying",
+};
+
 export interface CateringRefundIssueFact {
   kind: CateringRefundIssueKind;
   count: number;
@@ -73,7 +90,7 @@ export interface CateringRefundCoverage {
 
 export type CateringRefundDigest =
   | { kind: "unavailable" }
-  | { kind: "live"; shops: readonly CateringRefundShopFact[]; coverage: CateringRefundCoverage };
+  | { kind: "live"; shops: readonly CateringRefundShopFact[]; coverage: CateringRefundCoverage; panelAvailable: boolean };
 
 export function cateringRefundUnavailableLine(language: Language): DigestLine {
   return {
@@ -90,6 +107,7 @@ export function cateringRefundLines(
   language: Language,
   href: string | null,
   coverage: CateringRefundCoverage,
+  panelAvailable: boolean,
 ): DigestLine[] {
   const t = (key: TranslationKey, params?: Record<string, string | number>) => serverT(language, key, params);
   const lines: DigestLine[] = [];
@@ -128,12 +146,14 @@ export function cateringRefundLines(
       const issue = issues.get(kind);
       if (!issue || issue.count <= 0) continue;
       const text = plural(t, issue.count, `digest.catering.refund.${kind}_one`, `digest.catering.refund.${kind}_other`);
+      const panelAction = PANEL_ACTIONS[kind];
+      const action = panelAction ? " " + t(panelAvailable ? panelAction : "digest.catering.refund.check_with_issuer") : "";
       const earlier = issue.earlierSuccessDay
         ? ` ${plural(t, issue.count, "digest.catering.refund.earlier_success_day_one", "digest.catering.refund.earlier_success_day_other", {
           date: formatDateLabelWithYear(issue.earlierSuccessDay, language),
         })}`
         : "";
-      lines.push({ label, tone: INFORMATIONAL_KINDS.has(kind) ? "info" : "issue", href, text: text + earlier });
+      lines.push({ label, tone: INFORMATIONAL_KINDS.has(kind) ? "info" : "issue", href, text: text + action + earlier });
     }
     if (kinds === DATED_STATUSES && FAILED_OR_CANCELED.some((kind) => (issues.get(kind)?.count ?? 0) > 0)) {
       lines.push({ label, tone: "info", href, text: t("digest.catering.refund.failure_money_caveat") });

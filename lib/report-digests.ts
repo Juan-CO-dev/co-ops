@@ -24,7 +24,7 @@ import { buildLaborMoneyIO } from "@/lib/report-digests-labor";
 import type { ScheduleReader, ShopSchedule } from "@/lib/report-digests-schedule-shared";
 import { selectAllRows } from "@/lib/supabase-paginate";
 import { refundEventAmounts, type RefundEventRow } from "@/lib/catering/refund-events-shared";
-import { cateringRefundsObserveOn } from "@/lib/catering/refunds-shared";
+import { cateringRefundsObserveOn, cateringRefundsOn } from "@/lib/catering/refunds-shared";
 import { CATERING_REFUND_ISSUE_KINDS, type CateringRefundIssueFact, type CateringRefundShopFact } from "@/lib/report-digests-refunds-compose";
 import { validReportDate } from "@/lib/report-range";
 import { etCalendarDate } from "@/lib/operational-day";
@@ -335,7 +335,7 @@ export async function loadScopedCateringRefunds(sb: Sb, today: string, now: Date
     if (Array.isArray(data.shops) && data.shops.length === allowed.size &&
         data.shops.every((s): s is CateringRefundShopFact => validShop(s, allowed)) &&
         new Set(data.shops.map((s) => s.locationId)).size === allowed.size) {
-      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, coverage: {
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, panelAvailable: cateringRefundsOn(process.env), coverage: {
         observation: cateringRefundsObserveOn(process.env) ? observation : "paused",
         noticesOn: data.coverage.noticesOn,
       } } };

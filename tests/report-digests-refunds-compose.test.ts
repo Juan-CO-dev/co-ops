@@ -36,8 +36,8 @@ function shop(overrides: Partial<CateringRefundShopFact> = {}): CateringRefundSh
   return { locationId: A.id, chargeEventCents: 0, chargeEventCount: 0, approximateDateCount: 0, issues: [], ...overrides };
 }
 
-function live(shops: CateringRefundShopFact[], coverage = ACTIVE): CateringRefundDigest {
-  return { kind: "live", shops, coverage };
+function live(shops: CateringRefundShopFact[], coverage = ACTIVE, panelAvailable = true): CateringRefundDigest {
+  return { kind: "live", shops, coverage, panelAvailable };
 }
 
 const locales = [
@@ -218,15 +218,29 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     }
   });
 
-  it("renders closed wording for unknown statuses, with a refund-panel link for follow-up", () => {
-    const href = "https://ops.example.com/catering/refunds";
-    const lines = cateringRefundLines(shop({ issues: [
-      { kind: "check_current_status", count: 1 },
-      { kind: "current_status_unknown", count: 2 },
-    ] }), language, href, ACTIVE);
-    expect(lines.map(({ text, href }) => [text, href])).toEqual([
-      [lexicon["digest.catering.refund.check_current_status_one"], href],
-      [translated("digest.catering.refund.current_status_unknown_other", 2), href],
-    ]);
+  it.each([1, 2])("gives a reachable action for every panel-dependent issue at count %i", (count) => {
+    const issues: CateringRefundIssueFact[] = CATERING_REFUND_ISSUE_KINDS.map(kind => ({ kind, count }));
+    const affected = shop({ issues });
+    const issuer = language === "en"
+      ? "Check with the person who issued this refund in Stripe before reimbursing."
+      : "Antes de devolver el dinero, consulta con la persona que emitió este reembolso en Stripe.";
+    const panel = /\bpanel\b/i;
+    const panelLines = cateringRefundLines(affected, language, null, ACTIVE, true);
+    const offLines = cateringRefundLines(affected, language, null, ACTIVE, false);
+    const actionLines = panelLines.filter(line => panel.test(line.text));
+    expect(actionLines).toHaveLength(14);
+    expect(offLines).toHaveLength(panelLines.length);
+    panelLines.forEach((line, index) => {
+      if (panel.test(line.text)) expect(offLines[index]?.text).toContain(issuer);
+      else expect(offLines[index]).toEqual(line);
+    });
+    for (const body of mail(language, live([affected], ACTIVE, false))) {
+      expect(body).not.toMatch(panel);
+      expect(body.split(issuer)).toHaveLength(actionLines.length + 1);
+    }
+    for (const body of mail(language, live([affected]))) {
+      expect(body).toMatch(panel);
+      expect(body).not.toContain(issuer);
+    }
   });
 });

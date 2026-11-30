@@ -155,7 +155,7 @@ describe("B3 scoped refund reader (transport fixture)", () => {
     const facts = await loadScopedCateringRefunds(sb, today, now, [A, A]);
     expect(rpc.mock.calls).toEqual([["catering_refund_digest_facts", { p_start: start, p_end: end, p_as_of: now.toISOString(), p_scope: [A] }]]);
     expect(selects).toEqual([]);
-    expect(facts).toEqual({ refundsYesterday: [], refundDigest: { kind: "live", shops: [shop], coverage } });
+    expect(facts).toEqual({ refundsYesterday: [], refundDigest: { kind: "live", shops: [shop], coverage, panelAvailable: process.env.CATERING_REFUNDS === "1" } });
   });
   it.each([
     { ...payload, version: 1 }, { ...payload, source: "recovering" }, { ...payload, checkedAt: "bad" },
@@ -185,6 +185,17 @@ describe("B3 scoped refund reader (transport fixture)", () => {
         { locationId: A, amountCents: 9000 }, { locationId: A, amountCents: 5000 },
       ]);
       expect(calls.flat()).not.toContain("catering_refund_digest_facts");
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each(["", "1"])("supplies the quotes page's panel availability with digest ON and CATERING_REFUNDS=%j", async (setting) => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+    vi.stubEnv("CATERING_REFUND_DIGEST", "1");
+    vi.stubEnv("CATERING_REFUNDS", setting);
+    try {
+      const { sb } = client({ data: payload, error: null });
+      serviceClient.mockReturnValue(sb);
+      const facts = await buildIO(now).cateringRefunds!("2026-11-12", [A]);
+      expect(facts.refundDigest).toMatchObject({ kind: "live", panelAvailable: setting === "1" });
     } finally { vi.unstubAllEnvs(); }
   });
   it("the independent digest switch selects 0364 even with creates OFF; a missing RPC has no legacy fallback", async () => {
