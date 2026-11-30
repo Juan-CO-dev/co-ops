@@ -452,15 +452,21 @@ Part B3 (the digest, 0364) follows 0362. The 0363 sweep hotfix is independent.
 
 1. Install 0364 after 0359 and the accepted 0362 round 4. Leave the digest switch unset.
 2. Turn on B1 observation using step 3 above, including the database observation record and `CATERING_REFUNDS_OBSERVE=1`. On the refund inventory page, confirm that the first complete scan has finished across both shops. Check the last finished pass and the inventory counts in step 4. A sweep claim alone does not establish completion.
-3. Historical failures first discovered by that scan take their first-seen date. The daily digest covers *yesterday* in Eastern time. Let the legacy digest cover the final scan day before Juan sets `CATERING_REFUND_DIGEST=1`. For example, if the scan finishes on Monday ET, Tuesday's digest still covers Monday. Wednesday's digest can be the first B3 run.
+3. Historical failures first discovered by that scan take their first-seen date. The daily digest covers *yesterday* in Eastern time. Let the legacy digest cover the final scan day. For example, if the scan finishes on Monday ET, Tuesday's digest still covers Monday. Wednesday's digest can be the first B3 run.
+4. After that legacy digest runs, Juan sets `CATERING_REFUND_DIGEST=1` and redeploys the serving environment. The first digest run on that deployment uses B3.
 
-Juan can unset the digest switch to restore the legacy report on the next run. The refund panel and notices have independent switches.
+To roll back, Juan unsets `CATERING_REFUND_DIGEST` and redeploys the serving environment. The first digest run on that deployment uses the legacy report. The refund panel and notices have independent switches.
+
+0364 checks function fingerprints. If a later migration re-emits a pinned function body, update its fingerprint in the same change and verify both the digest reader and B1's create readiness gate on sim before rollout. A mismatch can make the digest unavailable and block refund creation even with the digest switch off. Check a scoped read with `catering_refund_digest_facts` and confirm `catering_refund_parts_ready()` returns true without issuing a production refund.
 
 Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Before paying another way, staff should check the refund panel when available. When the panel is off, check with the person who issued the refund in Stripe.
 
 Observed statuses can miss changes between scans or while notices are off. A failure or cancellation appears on its observed edge day. Another successful refund on the same payment calls for verification before reimbursement. Recent successful app requests with a baseline receipt decision appear on the decision day. Older baseline decisions share one coverage count. Dates for baseline receipts are the occurrence creation time, since those rows carry no observed_at. Open reservations and delivery obligations reflect the database snapshot at the check.
 
-The current quote determines the shop. An occurrence with an empty or mismatched shop contributes one standing attribution count until the shop agrees for recipients authorized for that quote. Empty scope returns zero shops. Only an all-shop recipient includes unassigned quotes. Integrity, scope or transport failures show “Refund figures unavailable.” All other digest sections continue normally.
+The current quote determines the shop. An occurrence with an empty or mismatched shop contributes one standing attribution count until the shop agrees for recipients authorized for that quote. Empty scope returns zero shops. Only an all-shop recipient includes unassigned quotes. On an integrity, scope or transport failure, the other digest sections continue. Staff see one instruction based on panel availability.
+
+- Panel on — “We couldn't load yesterday's refund figures. Before reimbursing a customer, open that order's refund panel and check whether its refund failed or was canceled.”
+- Panel off — “We couldn't load yesterday's refund figures. Before reimbursing a customer, confirm with the person who issued that order's refund in Stripe whether it failed or was canceled.”
 
 #### Standing items staff may see again
 
@@ -544,8 +550,8 @@ back to succeeded"), from the reason recorded on the notice at the moment it was
 first) and compares the next status with that one, never a timestamp. Stripe's documents do not say that a `failed` or
 `canceled` refund never changes again (UNVERIFIED, section B2.11): any later sighting of a status other than
 `succeeded` after a receipt was decided raises the staff notice anyway. **And the other way:** a refund whose receipt
-was withheld, or for which B2 started sending staff a failure notice, raises a staff notice "Refund now succeeded"
-when B2 next sees success. Starting the failure email records this obligation even if the email service refuses it.
+was withheld, or for which B2 started sending staff a notice about a change to a non-success status, raises a staff notice "Refund now succeeded"
+when B2 next sees success. Starting the earlier staff notice records this obligation even if the email service refuses it.
 A live scan checks for success even when the last recorded status was already `succeeded`. The same step raises
 the staff item and withholds any unattempted customer receipt (`failure_notified`). A receipt can no longer be
 scheduled or admitted, including a repeat attempt after the recovery item closes. An earlier accepted receipt

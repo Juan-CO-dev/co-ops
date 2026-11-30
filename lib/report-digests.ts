@@ -321,7 +321,10 @@ export async function loadScopedCateringRefunds(sb: Sb, today: string, now: Date
   Promise<Pick<CateringFacts, "refundsYesterday" | "refundDigest">> {
   const y = etDayRange(addDays(today, -1));
   const allowed = new Set(scope);
-  const unavailable: Pick<CateringFacts, "refundsYesterday" | "refundDigest"> = { refundsYesterday: [], refundDigest: { kind: "unavailable" } };
+  const panelAvailable = cateringRefundsOn(process.env);
+  const unavailable: Pick<CateringFacts, "refundsYesterday" | "refundDigest"> = {
+    refundsYesterday: [], refundDigest: { kind: "unavailable", panelAvailable },
+  };
   try {
     const { data, error } = await sb.rpc("catering_refund_digest_facts", {
       p_start: y.startIso, p_end: y.endExclusiveIso, p_as_of: now.toISOString(), p_scope: [...allowed],
@@ -335,7 +338,7 @@ export async function loadScopedCateringRefunds(sb: Sb, today: string, now: Date
     if (Array.isArray(data.shops) && data.shops.length === allowed.size &&
         data.shops.every((s): s is CateringRefundShopFact => validShop(s, allowed)) &&
         new Set(data.shops.map((s) => s.locationId)).size === allowed.size) {
-      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, panelAvailable: cateringRefundsOn(process.env), coverage: {
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, panelAvailable, coverage: {
         observation: cateringRefundsObserveOn(process.env) ? observation : "paused",
         noticesOn: data.coverage.noticesOn,
       } } };

@@ -18,7 +18,7 @@ vi.mock("server-only", () => ({}));
 import { TranslationProvider } from "@/lib/i18n/provider";
 import { RefundPanel } from "@/components/catering/quotes/RefundPanel";
 import { refundSummaryFromRpc, type RefundSummary, type RefundSummaryNotices } from "@/lib/catering/refunds-shared";
-import type { RefundCustomerEmailLine } from "@/lib/catering/refund-notices-shared";
+import { refundNoticeReasonGroup, type RefundCustomerEmailLine } from "@/lib/catering/refund-notices-shared";
 import { formatDateLabel, formatTime } from "@/lib/i18n/format";
 import { etCalendarDate } from "@/lib/operational-day";
 import type { Language } from "@/lib/i18n/types";
@@ -120,6 +120,26 @@ afterEach(() => {
 });
 
 describe("the refund panel's Customer email line [B2-18] [BB-3]", () => {
+  it.each(["en", "es"] as const)("B2O-2/B2F-6 withheld receipt describes the earlier staff notice without assuming failure or delivery (%s)", async (lang) => {
+    const reasons = ["failure_notified", "refund_failed", "refund_canceled"] as const;
+    const notices = okNotices({ refunds: reasons.map((reason) => ({
+      refundId: refundId(reason),
+      line: { key: "not_sent", group: refundNoticeReasonGroup("withheld", reason)! },
+      tell: false,
+    })) });
+    await renderPanel(summary([pay({ refunds: reasons.map((reason) => ref({ refund_id: refundId(reason) })) })], notices), lang);
+    const lines = screen.getAllByTestId("refund-notice-line").map((line) => line.textContent ?? "");
+    const statusChange = lines[0]!;
+    expect(statusChange).toMatch(lang === "en" ? /Not sent: [a-z]/ : /No se envió: [a-z]/);
+    expect(statusChange).not.toContain("..");
+    expect(statusChange).not.toMatch(/fail|falló/i);
+    expect(statusChange).toContain(lang === "en"
+      ? "we started sending staff a notice about a change in this refund's status, so we do not email the customer a receipt for it."
+      : "empezamos a enviar al equipo un aviso sobre un cambio en el estado de este reembolso, así que no le enviamos el recibo al cliente.");
+    expect(lines[1]).toContain(lang === "en" ? "Stripe says this refund failed." : "Stripe dice que este reembolso falló.");
+    expect(lines[2]).toContain(lang === "en" ? "Stripe says this refund was canceled." : "Stripe dice que este reembolso se canceló.");
+  });
+
   it.each(["en", "es"] as const)("[BB-3] [Fable F14b] %s: a summary WITHOUT `notices` renders MAIN's markup byte for byte (golden of 776c03cb's panel)", async (lang) => {
     const { container } = await renderPanel(summary(goldenPayments()), lang);
     expect(screen.queryAllByTestId("refund-notice-line")).toHaveLength(0);
