@@ -804,7 +804,9 @@ export function renderCateringDigest(
     subject: t("digest.catering.subject", { date, yesterday: sums.reduce((a, s) => a + s.ran, 0), today: sums.reduce((a, s) => a + s.today, 0) }),
     heading: t("digest.catering.heading", { date }),
     preheader: t("digest.catering.preheader"),
-    intro: f.refundDigest?.kind === "unavailable" ? [cateringRefundUnavailableLine(env.language)] : [], sections,
+    intro: f.refundDigest?.kind === "unavailable"
+      ? [cateringRefundUnavailableLine(env.language, f.refundDigest.panelAvailable)] : [],
+    sections,
     cta: { label: t("digest.cta.open_pipeline"), url: digestLink({ baseUrl: env.baseUrl, viewer: env.viewer }, { to: "pipeline" }) },
   });
 }

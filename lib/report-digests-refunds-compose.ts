@@ -89,13 +89,13 @@ export interface CateringRefundCoverage {
 }
 
 export type CateringRefundDigest =
-  | { kind: "unavailable" }
+  | { kind: "unavailable"; panelAvailable: boolean }
   | { kind: "live"; shops: readonly CateringRefundShopFact[]; coverage: CateringRefundCoverage; panelAvailable: boolean };
 
-export function cateringRefundUnavailableLine(language: Language): DigestLine {
+export function cateringRefundUnavailableLine(language: Language, panelAvailable: boolean): DigestLine {
   return {
     label: serverT(language, "digest.catering.refund.label"),
-    text: serverT(language, "digest.catering.refund.unavailable"),
+    text: serverT(language, panelAvailable ? "digest.catering.refund.unavailable_panel" : "digest.catering.refund.unavailable_issuer"),
     tone: "info",
     unknown: true,
     href: null,
@@ -112,7 +112,8 @@ export function cateringRefundLines(
   const t = (key: TranslationKey, params?: Record<string, string | number>) => serverT(language, key, params);
   const lines: DigestLine[] = [];
   const coverageLabel = t("digest.catering.refund.coverage_label");
-  if (shop.chargeEventCount > 0) {
+  const hasReportedFigure = shop.chargeEventCount > 0;
+  if (hasReportedFigure) {
     const amount = plural(t, shop.chargeEventCount, "digest.catering.refund.reported_one", "digest.catering.refund.reported_other", {
       money: formatCents(shop.chargeEventCents, language),
     });
@@ -155,7 +156,7 @@ export function cateringRefundLines(
         : "";
       lines.push({ label, tone: INFORMATIONAL_KINDS.has(kind) ? "info" : "issue", href, text: text + action + earlier });
     }
-    if (kinds === DATED_STATUSES && FAILED_OR_CANCELED.some((kind) => (issues.get(kind)?.count ?? 0) > 0)) {
+    if (hasReportedFigure && kinds === DATED_STATUSES && FAILED_OR_CANCELED.some((kind) => (issues.get(kind)?.count ?? 0) > 0)) {
       lines.push({ label, tone: "info", href, text: t("digest.catering.refund.failure_money_caveat") });
     }
   }

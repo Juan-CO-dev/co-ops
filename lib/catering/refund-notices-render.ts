@@ -191,7 +191,8 @@ function staffLines(i: StaffInput): { subject: string; lines: string[] } {
       const word = STATUS_WORDS[L][i.statusWord ?? "unknown"];
       const sentence = RECEIPT_SENTENCES[L][i.receiptSentence ?? "r_none"];
       if (i.statusWord === "succeeded") {
-        // [FX-5] a refund staff were told had failed (or whose receipt was withheld) is seen succeeded: staff only (Juan Q1)
+        // [FX-5] Success after a withheld receipt or an earlier staff notice started for a non-success status.
+        // Only staff get the recovery notice (Juan Q1).
         return en
           ? { subject: `Refund ${word} — ${head}`, lines: [`Refund ${word} — ${head}.`, sentence, "We did not email the customer that it succeeded. Open it in Stripe and tell the customer."] }
           : { subject: `Reembolso ${word} — ${head}`, lines: [`Reembolso ${word} — ${head}.`, sentence, "No le enviamos al cliente ningún correo de que se completó. Ábrelo en Stripe y avísale al cliente."] };

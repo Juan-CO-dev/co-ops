@@ -4,6 +4,8 @@ const { serviceClient } = vi.hoisted(() => ({ serviceClient: vi.fn() }));
 vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: serviceClient }));
 import { buildIO, loadCateringFacts, loadScopedCateringRefunds } from "@/lib/report-digests";
 import { renderCateringDigest } from "@/lib/report-digests-compose";
+import { formatCents } from "@/lib/i18n/format";
+import { serverT } from "@/lib/i18n/server";
 
 // W26/B140 (review r1): the daily catering digest reports every refund EVENT on the day it
 // happened, at what THAT refund gave back (catering_payment_refund_events, migration 0333) —
@@ -135,7 +137,9 @@ describe("catering digest refunds (W26/B140)", () => {
 describe("B3 scoped refund reader (transport fixture)", () => {
   const shop = { locationId: A, chargeEventCount: 1, chargeEventCents: 250, approximateDateCount: 0, issues: [] };
   const now = new Date("2026-11-12T12:00:00Z");
-  const unavailable = { refundsYesterday: [], refundDigest: { kind: "unavailable" } };
+  const unavailable = (panelAvailable: boolean) => ({
+    refundsYesterday: [], refundDigest: { kind: "unavailable", panelAvailable },
+  });
   function client(result: unknown, throws = false) {
     const rpc = vi.fn(async () => {
       if (throws) throw new Error("connection lost");
@@ -158,6 +162,33 @@ describe("B3 scoped refund reader (transport fixture)", () => {
     expect(facts).toEqual({ refundsYesterday: [], refundDigest: { kind: "live", shops: [shop], coverage, panelAvailable: process.env.CATERING_REFUNDS === "1" } });
   });
   it.each([
+    { setting: "", observation: "paused", pausedCount: 1 },
+    { setting: "1", observation: "active", pausedCount: 0 },
+  ])("B3F-9a local observation off renders paused despite active database coverage (setting $setting yields $observation)", async ({ setting, observation, pausedCount }) => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+    vi.stubEnv("CATERING_REFUND_DIGEST", "1");
+    vi.stubEnv("CATERING_REFUNDS_OBSERVE", setting);
+    try {
+      const { sb } = client({ data: { ...payload, coverage: { observation: "active", noticesOn: true } }, error: null });
+      serviceClient.mockReturnValue(sb);
+      const io = buildIO(now);
+      const today = "2026-11-12";
+      const base = await io.cateringFacts(today);
+      const refund = await io.cateringRefunds!(today, [A]);
+      expect(refund.refundDigest).toMatchObject({ kind: "live", coverage: { observation, noticesOn: true } });
+      const scope = { locations: [{ id: A, name: "Shop A" }], includeUnassigned: false };
+      for (const language of ["en", "es"] as const) {
+        const { html, text } = renderCateringDigest({ ...base, ...refund }, scope, { language, baseUrl: "https://ops.example.test" });
+        const paused = serverT(language, "digest.catering.refund.observation_paused");
+        for (const body of [html.replace(/&#0*39;|&#x27;|&apos;/gi, "'"), text]) {
+          expect(body.split(paused)).toHaveLength(pausedCount + 1);
+          expect(body).toContain(serverT(language, "digest.catering.refund.money_label"));
+          expect(body.split(formatCents(250, language))).toHaveLength(2);
+        }
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([
     { ...payload, version: 1 }, { ...payload, source: "recovering" }, { ...payload, checkedAt: "bad" },
     { ...payload, shops: [] }, { ...payload, shops: [shop, shop] }, { ...payload, shops: [{ ...shop, locationId: null }] },
     { ...payload, shops: [{ ...shop, issues: [{ kind: "future_issue", count: 1 }] }] },
@@ -168,7 +199,7 @@ describe("B3 scoped refund reader (transport fixture)", () => {
     { result: "refund_digest_not_installed" },
   ])("discards the whole refund section on contract drift %#", async (data) => {
     const { sb, selects } = client({ data, error: null });
-    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable);
+    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable(process.env.CATERING_REFUNDS === "1"));
     expect(selects).toEqual([]);
   });
   it("the runner uses legacy refund facts with the digest OFF even when creates and observation are ON", async () => {
@@ -198,6 +229,71 @@ describe("B3 scoped refund reader (transport fixture)", () => {
       expect(facts.refundDigest).toMatchObject({ kind: "live", panelAvailable: setting === "1" });
     } finally { vi.unstubAllEnvs(); }
   });
+  describe.each([
+    { failure: "RPC error", reply: { data: null, error: { code: "PGRST202" } }, throws: false },
+    { failure: "rejected payload", reply: { data: { ...payload, version: 1 }, error: null }, throws: false },
+    { failure: "thrown transport error", reply: undefined, throws: true },
+  ])("$failure", ({ reply, throws }) => {
+    it.each([false, true])("B3O-4/B3F-2 unavailable figures give one verification route for yesterday (panel %s)", async (panelAvailable) => {
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
+      vi.stubEnv("CATERING_REFUND_DIGEST", "1");
+      vi.stubEnv("CATERING_REFUNDS", panelAvailable ? "1" : "");
+      try {
+        const { sb, rpc, selects } = client(reply, throws);
+        serviceClient.mockReturnValue(sb);
+        const io = buildIO(now);
+        const today = "2026-11-12";
+        const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const scope = { locations: [{ id: A, name: "Shop A" }, { id: B, name: "Shop B" }], includeUnassigned: true };
+        const refund = await io.cateringRefunds!(today, [A, B, null]);
+        expect(refund).toEqual(unavailable(panelAvailable));
+        expect(rpc).toHaveBeenCalledTimes(1);
+        expect(selects).toEqual([]);
+
+        const base = await io.cateringFacts(today);
+        const legacyRefunds = [{ locationId: A, amountCents: 9911 }, { locationId: B, amountCents: 9822 }, { locationId: null, amountCents: 9733 }];
+        const facts = {
+          ...base,
+          ...refund,
+          refundsYesterday: legacyRefunds,
+          leads: [{
+            id: "unassigned-order", contactName: "Catering order", company: null, eventDate: today, timeWindow: null, headcount: null,
+            stage: "confirmed", leadSource: null, locationId: null, createdDay: today, followUpDate: null, externalRef: null,
+            isDelivery: false, valueCents: 0, dueCents: 0, prep: null,
+          }],
+        };
+        const copy = [
+          {
+            language: "en",
+            missing: "We couldn't load yesterday's refund figures.",
+            panel: "Before reimbursing a customer, open that order's refund panel and check whether its refund failed or was canceled.",
+            issuer: "Before reimbursing a customer, confirm with the person who issued that order's refund in Stripe whether it failed or was canceled.",
+          },
+          {
+            language: "es",
+            missing: "No pudimos cargar las cifras de reembolsos de ayer.",
+            panel: "Antes de devolverle dinero a un cliente, abre el panel de reembolsos de ese pedido y revisa si su reembolso falló o se canceló.",
+            issuer: "Antes de devolverle dinero a un cliente, confirma con la persona que emitió el reembolso de ese pedido en Stripe si falló o se canceló.",
+          },
+        ] as const;
+        for (const { language, missing, panel, issuer } of copy) {
+          const { html, text } = renderCateringDigest(facts, scope, { language, baseUrl: "https://ops.example.test" });
+          const expected = panelAvailable ? panel : issuer;
+          const opposite = panelAvailable ? issuer : panel;
+          for (const body of [html.replace(/&#0*39;|&#x27;|&apos;/gi, "'"), text]) {
+            expect(body.split(missing)).toHaveLength(2);
+            expect(body.split(`${missing} ${expected}`)).toHaveLength(2);
+            expect(body).not.toContain(opposite);
+            expect(body).not.toContain(serverT(language, "digest.catering.refund.money_label"));
+            for (const { amountCents } of legacyRefunds) expect(body).not.toContain(formatCents(amountCents, language));
+            expect(body).toContain("Shop A");
+            expect(body).toContain("Shop B");
+            expect(body).toContain(serverT(language, "digest.catering.no_shop"));
+          }
+        }
+      } finally { vi.unstubAllEnvs(); }
+    });
+  });
   it("the independent digest switch selects 0364 even with creates OFF; a missing RPC has no legacy fallback", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
     vi.stubEnv("CATERING_REFUND_DIGEST", "1");
@@ -206,14 +302,9 @@ describe("B3 scoped refund reader (transport fixture)", () => {
       const { sb, rpc, selects } = client({ data: null, error: { code: "PGRST202" } });
       serviceClient.mockReturnValue(sb);
       const io = buildIO(now);
-      expect(await io.cateringRefunds!("2026-11-12", [A])).toEqual(unavailable);
+      expect(await io.cateringRefunds!("2026-11-12", [A])).toEqual(unavailable(false));
       expect(rpc).toHaveBeenCalledTimes(1);
       expect(selects).toEqual([]);
     } finally { vi.unstubAllEnvs(); }
-  });
-  it.each([false, true])("reports the section unavailable on RPC failure (throws %s)", async (throws) => {
-    const { sb, selects } = client({ data: null, error: { code: "PGRST202" } }, throws);
-    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable);
-    expect(selects).toEqual([]);
   });
 });

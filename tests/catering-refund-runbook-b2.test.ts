@@ -61,6 +61,18 @@ describe("the Part B2 runbook section", () => {
     expect(flat).toContain("**never create a production refund as proof**, never send a live test receipt");
     expect(flat).toContain("`select public.catering_refund_notices_set(false);`");
   });
+  it("B3F-11 B3 rollout and rollback require redeploy and coordinated readiness verification", () => {
+    const digest = b2.split("### Daily staff refund digest (B3, 0364)")[1]?.split("### B2.1")[0] ?? "";
+    expect(digest).toMatch(/first complete scan.*both shops[\s\S]*Tuesday's digest still covers Monday[\s\S]*Wednesday's digest can be the first B3 run/);
+    expect(digest).toContain("sets `CATERING_REFUND_DIGEST=1` and redeploys the serving environment");
+    expect(digest).toContain("unsets `CATERING_REFUND_DIGEST` and redeploys the serving environment");
+    expect(digest).toContain("The first digest run on that deployment");
+    expect(digest).not.toContain("restore the legacy report on the next run");
+    expect(digest).toMatch(/re-emits a pinned function body.*fingerprint/);
+    expect(digest).toContain("verify both the digest reader and B1's create readiness gate on sim");
+    expect(digest).toContain("make the digest unavailable and block refund creation even with the digest switch off");
+    expect(digest).toContain("without issuing a production refund");
+  });
   it("the residuals (BB-9) in plain words", () => {
     for (const r of ["A refund can fail at Stripe days after the customer was told it was sent", "A refund created before notices were ON is never emailed",
       "\"Sent\" means our email service accepted it", "After OFF, a send already started can still finish (or fail) for up to 120 seconds",

@@ -60,9 +60,10 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     return lexicon[key].replace("{n}", String(count));
   }
 
-  it("reports an unavailable read exactly once, suppresses legacy refund facts and keeps the rest of the email", () => {
-    for (const body of mail(language, { kind: "unavailable" }, { locations: [A, B], includeUnassigned: true })) {
-      expect(body.split(lexicon["digest.catering.refund.unavailable"])).toHaveLength(2);
+  it.each([false, true])("reports an unavailable read exactly once with panel availability %s", (panelAvailable) => {
+    const key = panelAvailable ? "digest.catering.refund.unavailable_panel" : "digest.catering.refund.unavailable_issuer";
+    for (const body of mail(language, { kind: "unavailable", panelAvailable }, { locations: [A, B], includeUnassigned: true })) {
+      expect(body.split(lexicon[key])).toHaveLength(2);
       expect(body).toContain(empty);
       expect(body).not.toContain(formatCents(9911, language));
     }
@@ -71,7 +72,8 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
   it("keeps a zero-transition day distinct from an unavailable read and suppresses legacy facts", () => {
     for (const body of mail(language, live([shop()]))) {
       expect(body).toContain(empty);
-      expect(body).not.toContain(lexicon["digest.catering.refund.unavailable"]);
+      expect(body).not.toContain(lexicon["digest.catering.refund.unavailable_panel"]);
+      expect(body).not.toContain(lexicon["digest.catering.refund.unavailable_issuer"]);
       expect(body).not.toContain(formatCents(9911, language));
       expect(body).not.toContain(formatCents(0, language));
     }
@@ -171,12 +173,49 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     for (const body of mail(language, live([amount]))) {
       const earlierKey = count === 1 ? "digest.catering.refund.earlier_success_day_one" : "digest.catering.refund.earlier_success_day_other";
       expect(body).toContain(verify);
-      expect(body.split(lexicon["digest.catering.refund.failure_money_caveat"])).toHaveLength(2);
+      expect(body.split(lexicon["digest.catering.refund.failure_money_caveat"])).toHaveLength(cents > 0 ? 2 : 1);
       expect(body).toContain(lexicon[earlierKey].replace("{date}", formatDateLabelWithYear(day, language)));
       expect(body).toContain(lexicon["digest.catering.refund.recovered_one"]);
       expect(body).toContain(dontRefund);
       expect(body.split(formatCents(cents, language))).toHaveLength(cents > 0 ? 2 : 1);
       expect(body).not.toMatch(/nothing was refunded|no se reembolsó nada|replacement|reemplazó|dispute|disputa|expired card|tarjeta vencida/i);
+    }
+  });
+
+  it("B3F-6 failure caveat appears once only beside a reported figure", () => {
+    const failureKinds = ["failed", "canceled", "failed_same_order_success", "canceled_same_order_success"] as const;
+    const caveat = lexicon["digest.catering.refund.failure_money_caveat"];
+    const money = { chargeEventCount: 1, chargeEventCents: 8050 };
+    const amount = formatCents(money.chargeEventCents, language);
+    for (const kind of failureKinds) {
+      const issues = [{ kind, count: 1 }];
+      const action = kind === "failed" || kind === "canceled"
+        ? lexicon["digest.catering.refund.check_failed"]
+        : lexicon["digest.catering.refund.verify_order"];
+      for (const body of mail(language, live([shop({ issues })]))) {
+        expect(body).toContain(`${lexicon[`digest.catering.refund.${kind}_one`]} ${action}`);
+        expect(body).not.toContain(caveat);
+      }
+      for (const body of mail(language, live([shop({ ...money, issues })]))) {
+        expect(body).toContain(amount);
+        expect(body.split(caveat)).toHaveLength(2);
+      }
+    }
+    for (const body of mail(language, live([shop(money)]))) {
+      expect(body).toContain(amount);
+      expect(body).not.toContain(caveat);
+    }
+    const issues = failureKinds.map(kind => ({ kind, count: 1 }));
+    for (const body of mail(language, live([shop({ ...money, issues })]))) {
+      expect(body.split(caveat)).toHaveLength(2);
+      expect(body.indexOf(caveat)).toBeGreaterThan(body.indexOf(lexicon["digest.catering.refund.canceled_same_order_success_one"]));
+    }
+    for (const body of mail(language, live([shop({ issues }), shop({ ...money, locationId: B.id })]), {
+      locations: [A, B], includeUnassigned: false,
+    })) {
+      expect(body).toContain(amount);
+      expect(body).toContain(`${lexicon["digest.catering.refund.failed_one"]} ${lexicon["digest.catering.refund.check_failed"]}`);
+      expect(body).not.toContain(caveat);
     }
   });
 
@@ -206,24 +245,44 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     }
   });
 
-  it("prints a turn-on backlog as one coverage sentence plus only eligible receipt follow-up", () => {
-    const backlog = translated("digest.catering.refund.baseline_receipt_coverage_other", 50);
+  it("B3F-5 baseline receipt coverage stands alone at counts one and two", () => {
+    const coverageLines = language === "en"
+      ? ["1 refund was recorded without generating an automatic receipt. No follow-up is indicated by this count.",
+        "2 refunds were recorded without generating automatic receipts. No follow-up is indicated by this count."]
+      : ["Se registró 1 reembolso sin generar un recibo automático. Este recuento no indica que haya que hacer seguimiento.",
+        "Se registraron 2 reembolsos sin generar recibos automáticos. Este recuento no indica que haya que hacer seguimiento."];
+    for (const [index, line] of coverageLines.entries()) {
+      for (const body of mail(language, live([shop({ issues: [{ kind: "baseline_receipt_coverage", count: index + 1 }] })]))) {
+        expect(body).toContain(line);
+        expect(body).not.toContain(noBaselineAction);
+      }
+    }
+  });
+
+  it("prints both disjoint turn-on backlog counts with follow-up only on the eligible line", () => {
+    const backlog = language === "en"
+      ? "50 refunds were recorded without generating automatic receipts. No follow-up is indicated by this count."
+      : "Se registraron 50 reembolsos sin generar recibos automáticos. Este recuento no indica que haya que hacer seguimiento.";
+    const eligible = language === "en"
+      ? "1 successful refund requested in the app had no automatic receipt generated."
+      : "No se generó un recibo automático para 1 reembolso completado que se solicitó en la aplicación.";
     for (const body of mail(language, live([shop({ issues: [
       { kind: "baseline_receipt", count: 1 },
       { kind: "baseline_receipt_coverage", count: 50 },
     ] })]))) {
       expect(body.split(backlog)).toHaveLength(2);
-      expect(body).toContain(lexicon["digest.catering.refund.baseline_receipt_one"]);
+      expect(body.split(eligible)).toHaveLength(2);
       expect(body).toContain(noBaselineAction);
     }
   });
 
-  it.each([1, 2])("gives a reachable action for every panel-dependent issue at count %i", (count) => {
+  const issuer = language === "en"
+    ? "Before reimbursing, confirm the status of each refund with the person who issued it in Stripe."
+    : "Antes de devolver el dinero, confirma el estado de cada reembolso con la persona que lo emitió en Stripe.";
+
+  it.each([1, 2])("B3R-1 panel-off issuer guidance works for one or several refunds (count %i)", (count) => {
     const issues: CateringRefundIssueFact[] = CATERING_REFUND_ISSUE_KINDS.map(kind => ({ kind, count }));
     const affected = shop({ issues });
-    const issuer = language === "en"
-      ? "Check with the person who issued this refund in Stripe before reimbursing."
-      : "Antes de devolver el dinero, consulta con la persona que emitió este reembolso en Stripe.";
     const panel = /\bpanel\b/i;
     const panelLines = cateringRefundLines(affected, language, null, ACTIVE, true);
     const offLines = cateringRefundLines(affected, language, null, ACTIVE, false);
@@ -241,6 +300,37 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     for (const body of mail(language, live([affected]))) {
       expect(body).toMatch(panel);
       expect(body).not.toContain(issuer);
+    }
+  });
+
+  it.each([1, 2])("B3F-4 duplicate and unsent actions lead with the hold (count %i)", (count) => {
+    const actions = language === "en"
+      ? {
+          possible_duplicate: "Hold off on any further reimbursement for now. Check each refund's status in the refund panel.",
+          reserved_not_sent: "Don't resubmit any request yet. Check each request's status in the refund panel.",
+        }
+      : {
+          possible_duplicate: "Por ahora, no devuelvas más dinero de ninguna forma. Revisa el estado de cada reembolso en el panel de reembolsos.",
+          reserved_not_sent: "No vuelvas a enviar ninguna solicitud por ahora. Revisa el estado de cada solicitud en el panel de reembolsos.",
+        };
+    const kinds = ["possible_duplicate", "reserved_not_sent"] as const;
+    const affected = shop({ issues: kinds.map(kind => ({ kind, count })) });
+    for (const body of mail(language, live([affected]))) {
+      for (const kind of kinds) {
+        const summary = translated(`digest.catering.refund.${kind}_${count === 1 ? "one" : "other"}`, count);
+        if (language === "es" && kind === "possible_duplicate") {
+          const line = body.slice(body.indexOf(summary)).split(/[\n<]/, 1)[0];
+          expect(line).not.toContain("No hagas otro reembolso");
+        }
+        expect(body).toContain(`${summary} ${actions[kind]}`);
+      }
+      if (count === 2) expect(body).not.toMatch(/\b(the request|its status|la solicitud|su estado)\b/i);
+      expect(body).not.toContain(dontRefund);
+    }
+    for (const body of mail(language, live([affected], ACTIVE, false))) {
+      expect(body.split(issuer)).toHaveLength(kinds.length + 1);
+      expect(body).not.toContain(dontRefund);
+      for (const kind of kinds) expect(body).not.toContain(actions[kind]);
     }
   });
 });

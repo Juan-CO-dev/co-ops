@@ -3106,6 +3106,59 @@ group("kk7_partial_delivery_reopens_recovery", async (db) => {
   }
 });
 
+group("b2f3_partial_recovery_without_failure_sighting", async (db) => {
+  const s = await scene2(db);
+  const gm = await s.w.user("gm", { email: "issuer-b2f3@example.test" });
+  const recipients = ["issuer-b2f3@example.test", "mgr@example.test"];
+  for (const accepted of [false, true]) {
+    const { p, r, provider, horizon, first } = await flapFixture(db, s, { accepted, gm });
+    const sightingsBeforeFlap = await refundSightings(db, r);
+    const beforeRecovery = provider.calls.length;
+    const customerBefore = custCalls(provider);
+    const b = await beginRaw(db);
+    const recoveries = b.rows.filter((row) => row.kind === "staff_reversal" && row.refund_id === r.id);
+    eq(recoveries.map((row) => row.address).sort(), recipients, "both first recovery recipients were leased in one pass");
+    const [x, y] = recoveries;
+    await decideRaw(db, b, x);
+    await sendStaffRow(db, b, x, provider);
+    const beforeY = provider.calls.length;
+
+    r.status = "failed";
+    await mirror(db, s, p, [r]);
+    await decideRaw(db, b, y);
+    const xDelivery = await noticeById(db, x.notice_id);
+    const yDelivery = await noticeById(db, y.notice_id);
+    eq([xDelivery.state, yDelivery.state, yDelivery.reason], ["accepted", "obsolete", null],
+      "X was accepted and Y became obsolete against the failed mirror in the same pass");
+    eq([provider.calls.length, callsFor(provider, y.notice_id)], [beforeY, 0], "Y made no provider call");
+
+    r.status = "succeeded";
+    await mirror(db, s, p, [r]);
+    await endRaw(db, b.claim_id);
+    const sightingsAfterFlap = await refundSightings(db, r);
+    eq(sightingsAfterFlap.length, horizon + 1, "the complete flap added no sighting");
+    eq(sightingsAfterFlap, sightingsBeforeFlap, "the latest sighting is still the original succeeded sighting");
+
+    await step(db, s, { provider });
+    const items = await recoveryItems(db, r);
+    const replacement = items.find((row) => row.id !== first.id);
+    eq([items.length, replacement?.decision, Number(replacement?.observed_seq), (await refundSightings(db, r)).length],
+      [2, "live", horizon + 2, horizon + 2], "the open obligation alone raised one live replacement and one sighting");
+    eq((await deliveries(db, "occurrence_id = $1", [replacement?.id ?? first.id]))
+      .map((row) => `${row.recipient_address}:${row.state}`).sort(), recipients.map((address) => `${address}:accepted`),
+    "each intended recipient has one accepted replacement delivery");
+    eq(provider.calls.slice(beforeY).map((call) => call.envelope.to).sort(), recipients,
+      "the replacement made one provider call per intended recipient");
+    eq(provider.calls.slice(beforeRecovery).map((call) => call.envelope.to).sort(), [...recipients, x.address].sort(),
+      "X received the original and replacement recoveries and Y received only the replacement");
+
+    for (let i = 0; i < 3; i++) await step(db, s, { provider });
+    eq([(await refundSightings(db, r)).length, (await recoveryItems(db, r)).length, provider.calls.length, custCalls(provider)],
+      [horizon + 2, 2, beforeY + 2, customerBefore], "later scans add no sightings, recoveries, or provider calls, including customer calls");
+    eq((await recoveryOwed(db, r)).map((row) => Number(row.observed_seq)), [horizon], "the original obligation remains stored");
+  }
+});
+
 group("kk7_duplicate_destination_siblings", async (db) => {
   const s = await scene2(db);
   const gm = await s.w.user("gm", { email: "issuer-duplicate@example.test" });

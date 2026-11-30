@@ -236,6 +236,7 @@ describe("executable proofs (PGlite)", () => {
       "kk2_resighting_only_live_success", "kk2_resighting_overflow",
       "kk2_pre_admission_and_terminal_recovery", "kk2_two_recipients_two_horizons",
       "kk4_two_flaps_replace_wholly_obsolete_recovery", "kk7_partial_delivery_reopens_recovery",
+      "b2f3_partial_recovery_without_failure_sighting",
       "kk7_duplicate_destination_siblings"]) {
       expect(out).toMatch(new RegExp(`^ok   GROUP ${g}`, "m"));
     }
