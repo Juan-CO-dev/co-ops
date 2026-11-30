@@ -1,5 +1,4 @@
 -- Catering daily digest. Authored 2026-11-29. NOT APPLIED. CC/Juan gate.
--- APPLIED TO SIM 2026-11-30 UTC (schema_migrations version 20261130051602, name '0364_catering_refund_digest')
 -- Requires 0333, 0359 and 0362 round 4. 0363 is independent.
 begin;
 
