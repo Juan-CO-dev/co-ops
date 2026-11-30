@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { refundEventAmounts } from "../lib/catering/refund-events-shared.ts";
 import { base0362 } from "./sql-harness-0362-lib.mjs";
-import { observing, read, world, refundOf, listsOf, rpc } from "./sql-harness-0359-kit.mjs";
+import { asService, observing, read, world, refundOf, listsOf, rpc } from "./sql-harness-0359-kit.mjs";
 import { fx, noticesSet } from "./sql-harness-0362-kit.mjs";
 
 const sql = readFileSync(new URL("../supabase/migrations/0364_catering_refund_digest.sql", import.meta.url), "utf8");
@@ -112,6 +112,37 @@ try {
   for (const scope of [[], [w.shop, w.shop], [w.shop,w.other,null]]) {
     assert.deepEqual(new Set((await facts([start,end,asOf,scope])).shops.map(s => s.locationId)),new Set(scope));
   }
+  // 0120 requires a shop on a quote. Exercise the nullable reader contract in a
+  // rolled-back fixture so the real constraint holds for the rest of the harness.
+  await db.exec("begin");
+  try {
+    await db.exec("alter table public.catering_quotes alter column location_id drop not null");
+    const unassigned = await w.pay(await w.quote(null), "full", 1750);
+    await db.query(`insert into public.catering_payment_refund_events
+      (stripe_event_id, payment_id, refunded_at, cumulative_refunded_cents, recorded_at)
+      values ('evt_unassigned', $1, $2, 1750, $2)`, [unassigned.id, start]);
+    // Decode the named JSON arguments from loadScopedCateringRefunds into the RPC's SQL types.
+    async function shopsForScope(scope) {
+      const payload = { p_start: start, p_end: end, p_as_of: asOf, p_scope: scope };
+      const { rows } = await asService(db, () => db.query(`
+        select public.catering_refund_digest_facts(p_start => p_start, p_end => p_end,
+          p_as_of => p_as_of, p_scope => p_scope) as report
+        from json_to_record($1::json) as args(p_start timestamptz, p_end timestamptz, p_as_of timestamptz, p_scope uuid[])
+      `, [JSON.stringify(payload)]));
+      return rows[0].report.shops;
+    }
+    const assignedShops = await shopsForScope([w.shop, w.other]);
+    const allShops = await shopsForScope([w.shop, w.other, null]);
+    assert.deepEqual(assignedShops, allShops.filter(s => s.locationId !== null));
+    assert.deepEqual(allShops.filter(s => s.locationId === null), [{
+      locationId: null, chargeEventCount: 1, chargeEventCents: 1750, approximateDateCount: 0, issues: [],
+    }]);
+    assert.equal(assignedShops.find(s => s.locationId === w.shop).chargeEventCents, scoped.shops[0].chargeEventCents);
+    assert.equal(assignedShops.find(s => s.locationId === w.other).chargeEventCents, 99999);
+  } finally {
+    await db.exec("rollback");
+  }
+  console.log("PASS PP4 named JSON all-shop scope includes only its NULL bucket's unassigned refund");
   for (const params of [[end,start,asOf,[]],[start,"2020-11-04T05:00:00Z",asOf,[]],
     [start,end,start,[]],[start,end,"2999-01-01",[]],[start,end,asOf,null],
     [start,end,asOf,["00000000-0000-4000-8000-000000000001"]]]) {
