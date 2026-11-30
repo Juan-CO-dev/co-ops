@@ -53,6 +53,7 @@ import {
   type RefundSummary,
 } from "@/lib/catering/refunds-shared";
 import type { AuthContext } from "@/lib/session";
+import { loadRefundNoticeSummary } from "@/lib/catering/refund-notices-read";
 
 export * from "@/lib/catering/refunds-shared";
 
@@ -134,6 +135,18 @@ async function userNames(sb: ServiceClient, ids: string[]): Promise<Record<strin
   return out;
 }
 
+/**
+ * Part B2 (0362): the notice state merged into the summary, here, in the ONE path both `loadRefundSummary` and every
+ * mutation / check answer use [A-20]. A missing 0362 adds nothing (the panel stays B1's bytes).
+ */
+async function withNotices(sb: ServiceClient, summary: RefundSummary): Promise<RefundSummary> {
+  const n = await loadRefundNoticeSummary([summary.quoteId], sb);
+  if (n.status === "not_installed") return summary;
+  if (n.status === "unavailable") return { ...summary, notices: { status: "unavailable", noticesOn: false, refunds: [], coverageGaps: 0 } };
+  const q = n.quotes.get(summary.quoteId);
+  return { ...summary, notices: { status: "ok", noticesOn: q?.noticesOn ?? false, refunds: q?.refunds ?? [], coverageGaps: q?.coverageGaps ?? 0 } };
+}
+
 async function summaryFor(sb: ServiceClient, actor: AuthContext, quote: QuoteRow): Promise<RefundSummary> {
   const { data, error } = await sb.rpc("catering_refund_summary", { p_quote_ids: [quote.id] });
   if (error) {
@@ -144,12 +157,12 @@ async function summaryFor(sb: ServiceClient, actor: AuthContext, quote: QuoteRow
   if (!first) throw new CateringRefundError(404, "not_found");
   const people = [...new Set(first.requests.flatMap((r) => [r.requestedBy, r.resolvedBy]).filter((x): x is string => !!x))];
   const names = await userNames(sb, people);
-  return refundSummaryFromRpc(data, {
+  return withNotices(sb, refundSummaryFromRpc(data, {
     quoteId: quote.id,
     canRefund: actorMayRefund(actor, quote.location_id),
     canRelease: actorMayRelease(actor, quote.location_id),
     names,
-  })!;
+  })!);
 }
 
 /**

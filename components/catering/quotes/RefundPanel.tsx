@@ -420,6 +420,31 @@ export function RefundPanel({
     }
   };
 
+  /** Part B2: the "Customer email" line of one Stripe refund (absent when 0362 is not installed). Never an address. */
+  const noticeLine = (refundId: string | null) => {
+    const n = summary.notices;
+    if (!n || !refundId) return null;
+    if (n.status === "unavailable") return <span className="text-co-text-muted" data-testid="refund-notice-line" data-key="unavailable">{t("catering.refunds.notice.unavailable")}</span>;
+    const row = n.refunds.find((x) => x.refundId === refundId);
+    if (!row) return null;
+    const l = row.line;
+    const text = l.key === "will_send" ? t("catering.refunds.notice.will_send", { time: l.at ? when(l.at) : "" })
+      : l.key === "sent" ? t("catering.refunds.notice.sent", { time: l.at ? when(l.at) : "" })
+      : l.key === "not_sent" ? t("catering.refunds.notice.not_sent", { words: t(`catering.refunds.notice.reason.${l.group}` as TranslationKey) })
+      : t(`catering.refunds.notice.${l.key}` as TranslationKey);
+    return (
+      <span className={l.key === "maybe_sent" || row.tell ? "font-semibold text-co-warning-text" : "text-co-text-muted"} data-testid="refund-notice-line" data-key={l.key}>
+        {t("catering.refunds.notice.label")} {text}{row.tell ? ` ${t("catering.refunds.notice.tell")}` : ""}
+      </span>
+    );
+  };
+
+  /** [Fable F14b] the wrapper only when there IS a line: with no notices block the markup is main's, byte for byte. */
+  const noticeSpan = (refundId: string | null) => {
+    const line = noticeLine(refundId);
+    return line ? <span className="text-xs">{line}</span> : null;
+  };
+
   const refundLine = (p: RefundPaymentView, f: RefundStripeRefundView) =>
     p.known
       ? t("catering.refunds.refund.line", { refund: f.refundId, amount: money(f.amountCents), status: stripeStatus(f.status), date: f.createdAt ? when(f.createdAt) : "" })
@@ -609,6 +634,7 @@ export function RefundPanel({
             {r.resolvedBy && r.resolvedAt && ` ${t("catering.refunds.view.attached_by", { name: r.resolvedByName ?? t("catering.refunds.someone"), date: when(r.resolvedAt) })}`}
           </span>
         )}
+        {r.view === "bound" && noticeSpan(r.stripeRefundId)}
         {r.view === "released" && (
           <span className="text-xs text-co-text">
             {t("catering.refunds.view.released", { name: r.resolvedByName ?? t("catering.refunds.someone"), date: r.resolvedAt ? when(r.resolvedAt) : "" })}
@@ -685,6 +711,7 @@ export function RefundPanel({
                 ) : (
                   <span className="font-semibold text-co-cta-text">{t(`catering.refunds.refund.warning.${f.claimKind}` as TranslationKey)}</span>
                 )}
+                {noticeLine(f.refundId)}
               </div>
             ))}
           </div>
@@ -702,6 +729,9 @@ export function RefundPanel({
   return (
     <div className="co-card flex flex-col gap-3 p-4" data-testid="refund-panel">
       <h3 className="text-sm font-bold uppercase tracking-[0.14em] text-co-text-dim">{t("catering.refunds.heading")}</h3>
+      {summary.notices?.status === "ok" && summary.notices.coverageGaps > 0 && (
+        <p className="text-xs font-semibold text-co-warning-text" data-testid="refund-notice-coverage-gap">{t("catering.refunds.notice.coverage_gap")}</p>
+      )}
 
       {!current &&
         (loadFailed ? (

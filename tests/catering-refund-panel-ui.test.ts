@@ -31,6 +31,7 @@ import {
   type RefundSummary,
 } from "@/lib/catering/refunds-shared";
 import { formatCents, formatDateLabel, formatTime } from "@/lib/i18n/format";
+import { REFUND_NOTICE_REASON_GROUPS } from "@/lib/catering/refund-notices-shared";
 import { etCalendarDate } from "@/lib/operational-day";
 import type { Language } from "@/lib/i18n/types";
 import en from "@/lib/i18n/en.json";
@@ -1055,6 +1056,9 @@ const FAMILIES: Record<string, readonly string[]> = {
   "catering.refunds.reason.": REFUND_REASON_CODES,
   "catering.refunds.stripe_status.": ["pending", "succeeded", "failed", "canceled", "requires_action", "unknown"],
   "catering.refunds.cause.": CAUSES,
+  // [FX-18] Part B2 (0362): the panel's "Customer email" line and its reason words
+  "catering.refunds.notice.": ["baseline", "waiting", "sending", "maybe_sent", "none"],
+  "catering.refunds.notice.reason.": REFUND_NOTICE_REASON_GROUPS,
   "catering.refunds.outcome.": OUTCOMES,
   "catering.refunds.refund.warning.": REFUND_CLAIM_KINDS.filter((k) => k !== "bound" && k !== "none"),
   "catering.refunds.payment.kind.": ["deposit", "balance", "full"],

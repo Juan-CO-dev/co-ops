@@ -268,8 +268,12 @@ describe("step 9 and every citation: only plan section 8's Stripe URLs", () => {
     for (const u of urls) expect(PLAN_SECTION_8_URLS, u).toContain(u);
   });
 
-  it("outside Part B1 only Part A's two citations appear", () => {
-    const outside = runbook.slice(0, partBStart) + (partBEnd === -1 ? "" : runbook.slice(partBEnd));
+  it("outside Part B1 (and Part B2's own section, which cites what it relies on) only Part A's two citations appear", () => {
+    // Part B2 (0362) carries its own citation table (its section B2.11); it is excluded like Part B1's.
+    const b2Start = runbook.indexOf("\n## Part B2: customer and staff refund email (0362)");
+    const b2End = b2Start === -1 ? -1 : runbook.indexOf("\n## ", b2Start + 5);
+    const rest = runbook.slice(0, partBStart) + (partBEnd === -1 ? "" : runbook.slice(partBEnd));
+    const outside = b2Start === -1 ? rest : rest.replace(runbook.slice(b2Start, b2End === -1 ? undefined : b2End), "");
     for (const u of stripeUrls(outside)) expect(PART_A_URLS, u).toContain(u);
   });
 

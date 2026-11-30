@@ -404,7 +404,8 @@ describe("2a. the real lib, B2 / B3 NOT in the database (only B1 applied)", () =
     expect(body.summary.payments.map((p) => p.id)).toEqual([order.pay.id]);
     expect(body.summary.payments[0]!.refundableCents).toBeNull(); // never read: no figure
     expect(c.stripe.calls).toHaveLength(0);
-    expect(rpcNames(c)).toEqual(["catering_refund_summary"]);
+    // [FX-18] Part B2: the GET also asks 0362's stored read model (zero Stripe calls; `not_installed` without 0362 = B1's bytes)
+    expect(rpcNames(c)).toEqual(["catering_refund_summary", "catering_refund_notice_summary"]);
     const lead = await LEAD_GET(get(`/api/catering/pipeline/${Q}/refunds`), qParams(Q));
     expect(await lead.json()).toEqual({ quotes: [] });
     expect(c.stripe.calls).toHaveLength(0);
@@ -439,7 +440,7 @@ describe("2a. the real lib, B2 / B3 NOT in the database (only B1 applied)", () =
     expect(await answer(await RETRY(post(`/api/catering/quotes/${q}/refunds/${R}/retry`, {}), rParams(q)))).toEqual([503, "refunds_unavailable"]);
     expect(await answer(await RELEASE(post(`/api/catering/quotes/${q}/refunds/${R}/release`, RELEASE_BODY), rParams(q)))).toEqual([503, "refunds_unavailable"]);
     expect(await answer(await ATTACH(post(`/api/catering/quotes/${q}/refunds/${R}/attach`, ATTACH_BODY), rParams(q)))).toEqual([503, "refunds_unavailable"]);
-    expect(rpcNames(c)).toEqual(["catering_refund_summary"]); // the GET's F7 and nothing else
+    expect(rpcNames(c)).toEqual(["catering_refund_summary", "catering_refund_notice_summary"]); // the GET's F7 + 0362's stored read model [FX-18]
     expect(c.stripe.calls).toHaveLength(0);
   });
 

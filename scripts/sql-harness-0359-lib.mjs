@@ -7,6 +7,12 @@
  *   withPartsReady(db)       the ISOLATED TEST FIXTURE for the B2 / B3 gate: the fixture owner creates the two
  *                            readiness functions the later migrations will create.
  *
+ * STAGES (plan PLAN-refundB23.md 4.2, BB-5): `stage()` reads REFUND_HARNESS_STAGE (set by `--stage` in
+ * scripts/sql-harness-0359.mjs), "0359" by default. At stage "0362" `base({ upTo: "0359" })` is 0359 PLUS the REAL 0362
+ * (with B2's dependency columns), and `withPartsReady` creates ONLY the B3 stand-in and opens B2 through the REAL
+ * `catering_refund_notices_set(true)` (its `b2: "false"` = `notices_set(false)`). `base({ upTo: "0359only" })` is the
+ * 0359 base without any later file, at every stage (for the groups that are about the stand-ins themselves).
+ *
  * STAGE 0363 (hotfix 0363): with REFUND_HARNESS_STAGE=0363 in the environment, `base()` (upTo "0359", the default) is
  * 0359 PLUS the REAL 0363 (F13 / F17 re-emitted with `where true`), so every 0359 proof re-runs on the bodies prod will
  * carry:   REFUND_HARNESS_STAGE=0363 node scripts/sql-harness-0359.mjs
@@ -49,7 +55,15 @@ const CRON_0343 = must(
   "0343 cron lease",
 );
 
+/** The stage the 0359 proofs run on: "0359" (default) or "0362" (plan 4.2). Read at call time. */
+export const stage = () => (process.env.REFUND_HARNESS_STAGE === "0362" ? "0362" : "0359");
+
 export async function base({ upTo = "0359" } = {}) {
+  if (upTo === "0359" && stage() === "0362") {
+    const { base0362 } = await import("./sql-harness-0362-lib.mjs");
+    return base0362();
+  }
+  if (upTo === "0359only") upTo = "0359";
   const db = new PGlite();
   await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
     grant usage on schema public to anon, authenticated, service_role;
@@ -110,6 +124,14 @@ export async function base({ upTo = "0359" } = {}) {
  * creates them.
  */
 export async function withPartsReady(db, { b2 = "true", b3 = "true" } = {}) {
+  const real = (await db.query("select to_regprocedure('public.catering_refund_notices_installed()') is not null as r")).rows[0].r;
+  if (stage() === "0362" && real) {
+    // the REAL b2_ready (0362) is opened and closed by the operator statement; only B3 is a stand-in
+    const on = (await db.query("select notices_on from public.catering_refund_notice_control")).rows[0].notices_on;
+    if ((b2 === "true") !== on) await db.query("select public.catering_refund_notices_set($1)", [b2 === "true"]);
+    await db.exec(`create or replace function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select ${b3}::boolean $$;`);
+    return db;
+  }
   await db.exec(`create or replace function public.catering_refund_b2_ready() returns boolean language sql stable as $$ select ${b2}::boolean $$;
     create or replace function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select ${b3}::boolean $$;`);
   return db;
