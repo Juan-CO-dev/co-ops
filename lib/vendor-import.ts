@@ -230,12 +230,14 @@ async function bindingStands(batch: Pick<BatchRow, "adapter" | "location_id" | "
   if (batch.location_id === null || batch.adapter !== "usfoods-invoice-csv") return true;
   const stored = batch.report?.account_binding;
   if (!stored) return false;
-  return sameBinding(stored, accountBinding(Object.keys(stored), await loadAccountShops(vendorId)));
+  const accounts = Object.keys(stored);
+  if (Array.isArray(stored) || accounts.length === 0) return false;
+  return sameBinding(stored, accountBinding(accounts, await loadAccountShops(vendorId)));
 }
 async function retireStagedBatch(vendorId: string, batchId: string): Promise<void> {
   const { error } = await getServiceRoleClient().from("vendor_import_batches").update({ status: "superseded" })
     .eq("id", batchId).eq("vendor_id", vendorId).eq("status", "staged");
-  check(error);
+  if (error) throw new VendorImportError(503, "import_unavailable");
 }
 
 /** Active per-shop vendor accounts (0294): account number -> shop. */
@@ -395,11 +397,8 @@ export async function applyVendorImport(actor: AuthContext, vendorId: string, ba
     check(supersedeError);
     throw new VendorImportError(409, "stale_before_state");
   }
-  // RESIDUAL WINDOW (review r3, accepted for this PR): the binding is validated here, but the account mapping can
-  // still be corrected by another manager between this check and apply_vendor_import_shop, which checks catalog
-  // before-state only. Acceptable now: mappings are admin-only and rarely edited, every apply is a human-reviewed
-  // batch, and prod has 0 mappings today. Follow-up: move the binding check inside apply_vendor_import_shop's
-  // transaction (serialized with the mapping writers) in a later migration.
+  // Check the staged binding early. The shop apply RPC rechecks it under the account-table lock
+  // for new claims. Committed retries skip the precheck and return the stored RPC result.
   if (view.batch.status === "staged" && !(await bindingStands(view.batch, vendorId))) {
     // Review r2: an account mapping changed since staging, so the lines this batch kept may be another shop's.
     // Retire it so the file restages under the current mappings (the panel says "re-stage the file").
@@ -416,11 +415,10 @@ export async function applyVendorImport(actor: AuthContext, vendorId: string, ba
     p_batch_id: batchId, p_plan_digest: expectedDigest, p_actor: actor.user.id, p_ops: ops,
   });
   if (error) {
+    if (error.code === "55P03" || error.code === "57014") throw new VendorImportError(503, "import_unavailable");
     if (error.message.includes("stale_before_state") || error.message.includes("foreign_sku")) {
-      // The catalog moved under this batch: retire it so the same file can be
-      // staged again against the live catalog (0211 keys uniqueness on STAGED only).
-      await getServiceRoleClient().from("vendor_import_batches").update({ status: "superseded" })
-        .eq("id", batchId).eq("vendor_id", vendorId).eq("status", "staged");
+      // Retire the stale batch so the same file can be staged again (0211 keys uniqueness on STAGED only).
+      await retireStagedBatch(vendorId, batchId);
       throw new VendorImportError(409, "stale_before_state");
     }
     if (error.message.includes("plan_changed")) throw new VendorImportError(409, "plan_changed");

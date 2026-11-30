@@ -184,6 +184,12 @@ describe("vendor import payloads and errors", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code });
   });
+  it("preserves a retryable apply failure as 503", async () => {
+    vi.mocked(applyVendorImport).mockRejectedValue(new VendorImportError(503, "import_unavailable"));
+    const res = await applyPOST(apply(), { params });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: "import_unavailable" });
+  });
   it("maps staging adapter mismatch", async () => {
     vi.mocked(stageVendorImport).mockRejectedValue(new VendorImportError(400, "adapter_vendor_mismatch"));
     expect(await (await stagePOST(upload(), { params })).json()).toMatchObject({ code: "adapter_vendor_mismatch" });
