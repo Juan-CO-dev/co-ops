@@ -448,13 +448,27 @@ Part B3 (the digest, 0364) follows 0362. The 0363 sweep hotfix is independent.
 
 ### Daily staff refund digest (B3, 0364)
 
-Install 0364 after 0359 and the accepted 0362 round 4. Juan controls activation of the independent server switch `CATERING_REFUND_DIGEST=1`. Unsetting it immediately restores the existing reporting path on the next run. The refund-create and notice switches have their own gates.
+#### Turning on the digest (Juan)
 
-Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Staff should check the app refund panel before paying another way.
+1. Install 0364 after 0359 and the accepted 0362 round 4. Leave the digest switch unset.
+2. Turn on B1 observation using step 3 above, including the database observation record and `CATERING_REFUNDS_OBSERVE=1`. On the refund inventory page, confirm that the first complete scan has finished across both shops. Check the last finished pass and the inventory counts in step 4. A sweep claim alone does not establish completion.
+3. Historical failures first discovered by that scan take their first-seen date. The daily digest covers *yesterday* in Eastern time. Let the legacy digest cover the final scan day before Juan sets `CATERING_REFUND_DIGEST=1`. For example, if the scan finishes on Monday ET, Tuesday's digest still covers Monday. Wednesday's digest can be the first B3 run.
+
+Juan can unset the digest switch to restore the legacy report on the next run. The refund panel and notices have independent switches.
+
+Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Before paying another way, staff should check the refund panel when available. When the panel is off, check with the person who issued the refund in Stripe.
 
 Observed statuses can miss changes between scans or while notices are off. A failure or cancellation appears on its observed edge day. Another successful refund on the same payment calls for verification before reimbursement. Recent successful app requests with a baseline receipt decision appear on the decision day. Older baseline decisions share one coverage count. Dates for baseline receipts are the occurrence creation time, since those rows carry no observed_at. Open reservations and delivery obligations reflect the database snapshot at the check.
 
 The current quote determines the shop. An occurrence with an empty or mismatched shop contributes one standing attribution count until the shop agrees for recipients authorized for that quote. Empty scope returns zero shops. Only an all-shop recipient includes unassigned quotes. Integrity, scope or transport failures show “Refund figures unavailable.” All other digest sections continue normally.
+
+#### Standing items staff may see again
+
+| Digest item | Why it can persist | Staff action |
+|---|---|---|
+| Possible duplicate | Another refund is already attached to the request. A duplicate claim can remain on later digests after staff reconcile it. | Check both refunds with the issuer and confirm what the customer received before considering another reimbursement. |
+| Voided payment with a checkout reference | The voided payment can retain its checkout session indefinitely. | Treat this as a coverage note. If the customer reports a charge, verify the payment with the issuer before acting. |
+| Refund attributed to a different shop after a quote moves | The digest follows the quote's current shop. The historical occurrence keeps its original shop. | Confirm which shop owns follow-up with the other shop so one team handles the order. |
 
 ### B2.1 The switches (all must be open for anything to be sent)
 
