@@ -179,6 +179,38 @@ describe("twin tests: each span deep-equals loadBusinessReport for the same cust
 // ── Finality ────────────────────────────────────────────────────────────────────────────────────
 
 describe("finality: which day is final, and every state is named (never a 0)", () => {
+  it("missing straight cents cannot certify a zero-dollar labor day", async () => {
+    const newest = "2026-10-07";
+    for (const cents of [undefined, null, "", " ", "abc", Number.NaN, -1, 0.5, true, "9007199254740992"]) {
+      const { facts } = await hourly({
+        laborCostRow: ({ p_from, p_to }) =>
+          p_from === newest && p_to === newest ? { hourly_straight_cents: cents } : {},
+      });
+      expect(facts.latestFinalDay).toEqual({ kind: "unavailable" });
+      expect(facts.roleStep).toBeNull();
+    }
+
+    const { facts: badSpans } = await hourly({
+      laborCostRow: ({ p_from, p_to }) => {
+        if (p_from === WD && p_to === newest) return { hourly_straight_cents: "" };
+        if (p_from === WP && p_to === "2026-10-03") return { ot_premium_cents: "" };
+        return {};
+      },
+    });
+    expect(badSpans.latestFinalDay).toMatchObject({ kind: "ok", span: { from: newest } });
+    expect(badSpans.weekSoFar).toEqual({ kind: "unavailable" });
+    expect(badSpans.lastFullWeek).toEqual({ kind: "unavailable" });
+
+    for (const cents of [0, "0"]) {
+      const { facts } = await hourly({
+        laborCostRow: () => ({ hourly_straight_cents: cents, ot_premium_cents: cents }),
+      });
+      expect(kinds(facts)).toEqual(["ok", "ok", "ok"]);
+      expect(facts.latestFinalDay).toMatchObject({ kind: "ok", span: { from: newest } });
+      expect(facts.roleStep).toMatchObject({ date: newest, dayStraightCents: 0 });
+    }
+  });
+
   it("a stale current week (wrong builder) with a ready previous week → F1 is the previous week's newest day; F2 updating", async () => {
     const { facts } = await hourly({ weeks: [ready(WP), ready(WD, { builder_version: "labor-v2" })] });
     expect(facts.latestFinalDay).toMatchObject({ kind: "ok", span: { from: "2026-10-03" } });

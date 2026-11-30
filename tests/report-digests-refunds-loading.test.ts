@@ -197,10 +197,13 @@ describe("B3 scoped refund reader (transport fixture)", () => {
     { ...payload, shops: [{ ...shop, approximateDateCount: 2 }] },
     { ...payload, shops: [{ ...shop, issues: [{ kind: "failed", count: 1, earlierSuccessDay: "2026-02-29" }] }] },
     { result: "refund_digest_not_installed" },
-  ])("discards the whole refund section on contract drift %#", async (data) => {
-    const { sb, selects } = client({ data, error: null });
-    expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable(process.env.CATERING_REFUNDS === "1"));
-    expect(selects).toEqual([]);
+  ])("discards the whole refund section on contract drift with the panel off %#", async (data) => {
+    vi.stubEnv("CATERING_REFUNDS", "");
+    try {
+      const { sb, selects } = client({ data, error: null });
+      expect(await loadScopedCateringRefunds(sb, "2026-11-12", now, [A])).toEqual(unavailable(false));
+      expect(selects).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
   });
   it("the runner uses legacy refund facts with the digest OFF even when creates and observation are ON", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://ops.example.test");
@@ -266,14 +269,14 @@ describe("B3 scoped refund reader (transport fixture)", () => {
           {
             language: "en",
             missing: "We couldn't load yesterday's refund figures.",
-            panel: "Before reimbursing a customer, open that order's refund panel and check whether its refund failed or was canceled.",
-            issuer: "Before reimbursing a customer, confirm with the person who issued that order's refund in Stripe whether it failed or was canceled.",
+            panel: "Before reimbursing a customer, open that order's refund panel and check whether any refunds failed or were canceled.",
+            issuer: "Before reimbursing a customer, confirm with the person who issued that order's refunds in Stripe whether any failed or were canceled.",
           },
           {
             language: "es",
             missing: "No pudimos cargar las cifras de reembolsos de ayer.",
-            panel: "Antes de devolverle dinero a un cliente, abre el panel de reembolsos de ese pedido y revisa si su reembolso falló o se canceló.",
-            issuer: "Antes de devolverle dinero a un cliente, confirma con la persona que emitió el reembolso de ese pedido en Stripe si falló o se canceló.",
+            panel: "Antes de devolverle dinero a un cliente, abre el panel de reembolsos de ese pedido y revisa si algún reembolso falló o se canceló.",
+            issuer: "Antes de devolverle dinero a un cliente, confirma con la persona que emitió los reembolsos de ese pedido en Stripe si alguno falló o se canceló.",
           },
         ] as const;
         for (const { language, missing, panel, issuer } of copy) {

@@ -193,6 +193,7 @@ function sealSnapshot(value: unknown): PreloadResult {
       // A promise is not data. Its rejection gets a handler, so it is never an `unhandledRejection`.
       if (v instanceof Promise) { void PROMISE_CATCH.call(v, noop); refused = true; return undefined; }
       if (v instanceof Date) {
+        if (Object.getOwnPropertyDescriptor(v, "then")) { refused = true; return undefined; }
         let epoch = Number.NaN;
         try { epoch = DATE_EPOCH.call(v); } catch { /* not a real Date */ }
         if (!Number.isFinite(epoch)) refused = true;
@@ -226,7 +227,11 @@ function sealSnapshot(value: unknown): PreloadResult {
         const carried = typeof k === "string" && k !== "then" && d.enumerable === true && (length < 0 || isElement);
         if (!carried) refused = true;
         // A record's undefined property is no property (JSON). In an array it is refused, by `sealed`.
-        if (d.value === undefined && !isElement) continue;
+        if (d.value === undefined && !isElement) {
+          nodes += 1;
+          if (nodes > SEAL_MAX_NODES) capped = true;
+          continue;
+        }
         const child = sealed(d.value, depth + 1);
         if (isElement) elements += 1;
         // `defineProperty`, never an assignment: an own key named `__proto__` must stay a key of the copy.

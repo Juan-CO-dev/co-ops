@@ -146,9 +146,15 @@ export function cateringRefundLines(
     for (const kind of kinds) {
       const issue = issues.get(kind);
       if (!issue || issue.count <= 0) continue;
-      const text = plural(t, issue.count, `digest.catering.refund.${kind}_one`, `digest.catering.refund.${kind}_other`);
+      const summaryKind = !hasReportedFigure && (kind === "first_observed_success" || kind === "recovered" || kind === "mirror_discovery_succeeded")
+        ? (`${kind}_no_figure` as const)
+        : kind;
+      const text = plural(t, issue.count, `digest.catering.refund.${summaryKind}_one`, `digest.catering.refund.${summaryKind}_other`);
       const panelAction = PANEL_ACTIONS[kind];
-      const action = panelAction ? " " + t(panelAvailable ? panelAction : "digest.catering.refund.check_with_issuer") : "";
+      const panelOffAction = kind === "reserved_not_sent" || kind === "verification_unresolved"
+        ? "digest.catering.refund.check_requests_with_stripe"
+        : "digest.catering.refund.check_with_issuer";
+      const action = panelAction ? " " + t(panelAvailable ? panelAction : panelOffAction) : "";
       const earlier = issue.earlierSuccessDay
         ? ` ${plural(t, issue.count, "digest.catering.refund.earlier_success_day_one", "digest.catering.refund.earlier_success_day_other", {
           date: formatDateLabelWithYear(issue.earlierSuccessDay, language),

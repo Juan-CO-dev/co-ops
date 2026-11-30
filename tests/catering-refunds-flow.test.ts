@@ -110,6 +110,8 @@ interface Ctx {
   onStripe: ((call: HttpFakeCall) => void | Promise<void>) | null;
   /** `created` (epoch seconds) of a refund the POST makes = the arm's own second + this. 0 = the arm's own second. */
   armOffsetSec: number;
+  nudgeWholeSecondArm: boolean;
+  seedWholeSecondArm: boolean;
   /** Rewrites the 2xx body the POST answers (the refund itself is made as Stripe would). */
   bendPost: ((body: Record<string, unknown>) => unknown) | null;
   /** When set, the POST of this press gets a short timeout (the clock is moved after the arm; see `shortPost`). */
@@ -147,6 +149,8 @@ async function ctx(f: FlowDb, opts: { slots?: "location" | "both" } = {}): Promi
     client: () => makeClient(db),
     onStripe: null,
     armOffsetSec: 0,
+    nudgeWholeSecondArm: false,
+    seedWholeSecondArm: false,
     bendPost: null,
     postTimeoutDeadline: null,
     restoreNow: null,
@@ -173,9 +177,27 @@ async function ctx(f: FlowDb, opts: { slots?: "location" | "both" } = {}): Promi
       c.restoreNow = null;
       const id = new URLSearchParams(call.body ?? "").get("metadata[refund_request_id]") ?? "";
       if (call.idempotencyKey !== `catering-refund:${id}`) c.violations.push(`a POST whose key ${call.idempotencyKey} is not its request's`);
-      const armed = /^[0-9a-f-]{36}$/.test(id) ? await owned(db, () => armedEpoch(db, id)) : null;
-      if (armed === null) c.violations.push(`a POST for ${id || "no request id"} whose request row was not armed when it left`);
-      else stripe.world.opts.createdAt = () => Math.floor(armed) + c.armOffsetSec;
+      await owned(db, async () => {
+        const armed = /^[0-9a-f-]{36}$/.test(id) ? await armedEpoch(db, id) : null;
+        if (armed === null) {
+          c.violations.push(`a POST for ${id || "no request id"} whose request row was not armed when it left`);
+          return;
+        }
+        const second = Math.floor(armed);
+        stripe.world.opts.createdAt = () => second + c.armOffsetSec;
+
+        let at = armed;
+        if (c.seedWholeSecondArm) {
+          const microseconds = Math.round((armed - second) * 1_000_000);
+          await kit.backdate(db, "catering_refund_requests", "create_armed_at", id, `${microseconds} microseconds`);
+          expect(await armedEpoch(db, id), "the fixture seeded the arm on its whole second").toBe(second);
+          at = second;
+        }
+        // T1 binds when created equals the arm. Move an exact-second arm so created precedes it in the same second.
+        if (c.nudgeWholeSecondArm && at === second) {
+          await kit.backdate(db, "catering_refund_requests", "create_armed_at", id, "-3 milliseconds");
+        }
+      });
     }
     await c.onStripe?.(call);
   };
@@ -606,7 +628,8 @@ describe("5 a crash at each step", () => {
 
   it("after the POST, before finish, Stripe's created in the arm's OWN second [T1]: NOT bound; attachable; still unconfirmed", async () => {
     const c = await ctx(f);
-    c.armOffsetSec = 0;
+    c.nudgeWholeSecondArm = true;
+    c.seedWholeSecondArm = true;
     const o = await order(c, [30_000]);
     const p = o.pays[0]!;
     await crashAt(c, o.quote, body(10_000, 30_000), (call) => call.phase === "before" && isRpc(call, "catering_refund_finish"));
@@ -728,19 +751,7 @@ describe("7-8 [R8] [S9] 2xx answers that do not match; a lost answer after a rea
     const o = await order(c, [10_000, 20_000]);
     const [dep, bal] = o.pays as [KitPayment, KitPayment];
     c.bendPost = bend;
-    // P3 sweep 1 (item E), fixture only. Stripe's `created` is the arm's own second (`floor(arm)`, armOffsetSec 0), so
-    // an arm that falls EXACTLY on a whole second (about 1 run in 1000) gives created == arm, and the CORRECT T1 rule
-    // (created >= arm) binds the row in the post-POST reread (lib/catering/refunds.ts:551). On such an arm the fixture
-    // moves it 3 ms LATER, under the client's mutex, before the fake makes the refund: `created` stays the arm's own
-    // second and is before the arm, as on every other run, so T1 is reached and correctly does not bind.
-    c.onStripe = async (call) => {
-      if (call.method !== "POST" || call.path !== "/v1/refunds") return;
-      const id = new URLSearchParams(call.body ?? "").get("metadata[refund_request_id]") ?? "";
-      await owned(c.db, async () => {
-        const at = await armedEpoch(c.db, id);
-        if (at !== null && at % 1 === 0) await kit.backdate(c.db, "catering_refund_requests", "create_armed_at", id, "-3 milliseconds");
-      });
-    };
+    c.nudgeWholeSecondArm = true;
     const rows = pressed(await press(c, o.quote, body(30_000, 30_000)));
     const armed = (await armedEpoch(c.db, rows[0]!.requestId))!;
     expect(armed % 1, "the arm did not fall on a whole second").not.toBe(0);
@@ -1181,7 +1192,8 @@ describe("14 [Q4] [T1] attach: a refund whose metadata was removed, and one crea
 
   it("[T1] a refund created in the arm's own second (metadata intact): not auto-bound, attachable, attached by a MoO", async () => {
     const c = await ctx(f);
-    c.armOffsetSec = 0;
+    c.nudgeWholeSecondArm = true;
+    c.seedWholeSecondArm = true;
     const o = await order(c, [30_000]);
     const p = o.pays[0]!;
     c.stripe.script("create", networkError("after_executing"));
@@ -1189,6 +1201,9 @@ describe("14 [Q4] [T1] attach: a refund whose metadata was removed, and one crea
     const req = rows[0]!.requestId;
     const refund = c.stripe.world.refunds.find((x) => x.paymentIntentId === p.pi)!;
     expect(refund.metadata.refund_request_id).toBe(req);
+    const armed = (await armedEpoch(c.db, req))!;
+    expect(armed % 1, "the arm did not fall on a whole second").not.toBe(0);
+    expect(refund.created).toBe(Math.floor(armed));
     await relive(c);
     expect((await readNow(c, p.id)).bound).toEqual([]);
     expect(await claimsOf(c.db, p.id)).toEqual([{ refund_id: refund.id, kind: "mismatch", attachable_to: req }]);

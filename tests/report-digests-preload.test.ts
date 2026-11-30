@@ -1109,6 +1109,17 @@ describe("H2 (E2): the seal is JSON-safe data only", () => {
     return (await runWith(clock, [phase("p", 5_000, () => [valued("a", value)])])).get("a");
   };
 
+  it("Date with an own data then is unavailable while an ordinary Date seals to epoch", async () => {
+    expect(await sealOf(() => new Date(EPOCH))).toEqual({ kind: "ok", value: EPOCH });
+    for (const value of ["later", undefined]) {
+      expect(await sealOf(() => Object.defineProperty(new Date(EPOCH), "then", { value }))).toEqual({ kind: "unavailable" });
+    }
+    let reads = 0;
+    const date = Object.defineProperty(new Date(EPOCH), "then", { get() { reads += 1; } });
+    expect(await sealOf(() => date)).toEqual({ kind: "unavailable" });
+    expect(reads).toBe(0);
+  });
+
   it("H2 bullet 1, what is sealed: plain records and arrays of strings, finite numbers, booleans and null, as they are; a Date as its epoch; a record's undefined property left out; the sealed value survives a JSON round trip unchanged", async () => {
     const produced = {
       s: "text", empty: "", n: 5, zero: 0, negative: -1.5, yes: true, no: false, none: null, missing: undefined,
@@ -1181,6 +1192,9 @@ describe("H2 (E2): the seal is JSON-safe data only", () => {
     expect(await sealOf(() => numbers(10_000))).toEqual({ kind: "unavailable" });
     expect(await sealOf(() => record(9_999))).toEqual({ kind: "ok", value: record(9_999) });
     expect(await sealOf(() => record(10_000))).toEqual({ kind: "unavailable" });
+    const omitted = (n: number) => Object.fromEntries(numbers(n).map((i) => [`k${i}`, undefined]));
+    expect(await sealOf(() => omitted(9_999))).toEqual({ kind: "ok", value: {} });
+    expect(await sealOf(() => omitted(10_000))).toEqual({ kind: "unavailable" });
     // 1 + 100 arrays + 100 × 99 numbers = 10,001; with 98 numbers in the last one, 10,000.
     const grid = (last: number) => Array.from({ length: 100 }, (_, i) => numbers(i === 99 ? last : 99));
     expect(await sealOf(() => grid(98))).toEqual({ kind: "ok", value: grid(98) });
