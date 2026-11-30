@@ -56,10 +56,13 @@ const CRON_0343 = must(
 );
 
 /** The stage the 0359 proofs run on: "0359" (default) or "0362" (plan 4.2). Read at call time. */
-export const stage = () => (process.env.REFUND_HARNESS_STAGE === "0362" ? "0362" : "0359");
+export const stage = () => {
+  const selected = process.env.REFUND_HARNESS_STAGE;
+  return selected === "0362" || selected === "0364" ? selected : "0359";
+};
 
 export async function base({ upTo = "0359" } = {}) {
-  if (upTo === "0359" && stage() === "0362") {
+  if (upTo === "0359" && stage() !== "0359") {
     const { base0362 } = await import("./sql-harness-0362-lib.mjs");
     return base0362();
   }
@@ -125,10 +128,15 @@ export async function base({ upTo = "0359" } = {}) {
  */
 export async function withPartsReady(db, { b2 = "true", b3 = "true" } = {}) {
   const real = (await db.query("select to_regprocedure('public.catering_refund_notices_installed()') is not null as r")).rows[0].r;
-  if (stage() === "0362" && real) {
+  if (stage() !== "0359" && real) {
     // the REAL b2_ready (0362) is opened and closed by the operator statement; only B3 is a stand-in
     const on = (await db.query("select notices_on from public.catering_refund_notice_control")).rows[0].notices_on;
     if ((b2 === "true") !== on) await db.query("select public.catering_refund_notices_set($1)", [b2 === "true"]);
+    if (stage() === "0364") {
+      if (b3 !== "true" || !(await one(db, "select public.catering_refund_b3_ready() as ready")).ready)
+        throw new Error("Stage 0364 requires the real B3");
+      return db;
+    }
     await db.exec(`create or replace function public.catering_refund_b3_ready() returns boolean language sql stable as $$ select ${b3}::boolean $$;`);
     return db;
   }

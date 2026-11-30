@@ -347,11 +347,12 @@ export function leftoverSQL(f) {
     (public.catering_refund_notices_installed() and not (select notices_on from public.catering_refund_notice_control)) as b2_intact_off,
     (select not observe_on and transitions = 0 and last_claim_at is null from public.catering_refund_observation) as observation_pristine`;
 }
-export async function preflight(query) {
+export async function preflight(query, stage = '0362') {
   const rows = await query(`begin read only; set local statement_timeout = '10s';
     select to_regclass('public.catering_refund_notice_control') is not null as b2,
       (to_regclass('public.catering_refund_observed') is not null) as b1,
       public.catering_refund_notices_installed() as intact,
+      ${stage === '0364' ? 'public.catering_refund_b3_ready()' : "to_regprocedure('public.catering_refund_b3_ready()') is null"} as b3_expected,
       (select notices_on from public.catering_refund_notice_control) as on_,
       ((select count(*) from public.catering_refund_notices) + (select count(*) from public.catering_refund_notice_occurrences))::int as b2_rows,
       ((select count(*) from public.catering_refund_observed) + (select count(*) from public.catering_refund_payment_state)
@@ -362,6 +363,7 @@ export async function preflight(query) {
   const r = rows[rows.length - 1];
   assert.equal(r?.b1, true, '0359 is not applied'); assert.equal(r.b2, true, '0362 is not applied');
   assert.equal(r.intact, true, '0362 is not installed-and-intact (installed() false)');
+  assert.equal(r.b3_expected, true, 'unexpected B3 installation for requested stage');
   assert.equal(r.on_, false, 'notices are recorded ON: this proof starts from OFF');
   assert.equal(r.b2_rows, 0, 'B2 rows exist on this sim: only the fixture\'s may');
   assert.equal(r.b1_rows, 0, 'B1 state / mirror / request rows exist: the scan would fan them out');
@@ -370,8 +372,8 @@ export async function preflight(query) {
   return r;
 }
 
-export async function runProof(query, { log = console.log, selfTest = false } = {}) {
-  await preflight(query);
+export async function runProof(query, { log = console.log, selfTest = false, stage = '0362' } = {}) {
+  await preflight(query, stage);
   const f = fixture();
   log(`FIXTURE ${JSON.stringify({ tag: f.tag, shop: f.shop, owner: f.owner, mgr: f.mgr, cust: f.cust, lead: f.lead, q: f.q, p: f.p })}`);
   let failed = 0;
@@ -415,6 +417,31 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
     await step('fixture (committed, synthetic, tagged)', async () => { await query(fixtureSQL(f)); fixtureMade = true; return f.tag; });
     if (!fixtureMade) throw new Error('no fixture');
     for (let i = 0; i < 8; i++) await noticeOf(i);
+
+    if (stage === '0364') await step('0364 snapshot across F6 and B2 commits', async () => {
+      // Yesterday excludes today's new edges. A pending mirror is standing work
+      // immediately, including the interval before B2 records the new status.
+      const end = "(date_trunc('day',statement_timestamp() at time zone 'America/New_York') at time zone 'America/New_York')";
+      const start = `(((${end} at time zone 'America/New_York') - interval '1 day') at time zone 'America/New_York')`;
+      const body = capture(callInto(`public.catering_refund_digest_facts(${start},${end},statement_timestamp(),array[${q(f.shop)}::uuid])`));
+      const count = answer => {
+        assert.equal(answer?.ok?.version, 2);
+        const row = answer.ok.shops[0];
+        assert.equal(row.chargeEventCents, 0);
+        return row.issues.find(g => g.kind === 'current_pending')?.count ?? 0;
+      };
+      const ids = byPay.get(0);
+      const initial = count(await tx('b3-before', body, SVC));
+      const changed = readBody(f, 0, ids, 'pending');
+      const together = await proceed({ body: changed + ';' + observeBody(), role: SVC }, { body, role: SVC }, 'b3-snapshot');
+      assert.equal(count(together.racer), initial + (selfTest ? ids.length : 0));
+      assert.equal(count(await tx('b3-after', body, SVC)), initial + ids.length);
+      await tx('b3-f6-only', readBody(f, 0, ids), SVC);
+      assert.equal(count(await tx('b3-between', body, SVC)), initial);
+      await tx('b3-observe', observeBody(), SVC);
+      assert.equal(count(await tx('b3-reconciled', body, SVC)), initial);
+      return selfTest ? 'sequential committed outcomes' : 'old snapshot during uncommitted change, new snapshot after commit';
+    });
 
     // ── fan-out rows (control UPD -> users KS asc -> payments KS asc -> inserts) ──
     await step('L1 fan-out vs main\'s webhook payment UPDATE (KS vs NKU): the UPDATE PROCEEDS', async () => {
@@ -548,7 +575,7 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
     //    main rows, every parent delete and the observation reset; rolled back) vs B1's F5 / F5 + F6 / F8 ──
     for (const [label, body] of [['L18 F5 read_begin', (i) => f5Body(f, i)], ['L19 F5 + F6 a whole read', (i) => readBody(f, i, byPay.get(i) ?? [])],
                                  ['L20 F8 reserve (its probe: users SH -> payments NKU, held)', (i) => reserveProbeBody(f, i)]]) {
-      if (label.startsWith('L20')) { await query(B3_STAND_IN_SQL); f.b3Created = true; }
+      if (stage === '0362' && label.startsWith('L20')) { await query(B3_STAND_IN_SQL); f.b3Created = true; }
       for (const order of ['cleanup-first', 'b1-first']) {
         await step(`${label} vs the REAL fixture cleanup (cleanupStatements: control -> users -> quotes -> payments -> observation FOR UPDATE before any delete, then every delete and the observation reset), ${order}: the second waits at its FIRST lock, no deadlock`, async () => {
           await fresh(2);
@@ -749,9 +776,13 @@ export async function runProof(query, { log = console.log, selfTest = false } = 
 }
 
 /** OFFLINE: the same fixture and statements on PGlite (0357 -> 0358 -> 0359 -> 0362), one session. */
-export async function selfTest(log = console.log) {
+export async function selfTest(log = console.log, stage = '0362') {
   const H = await import('../sql-harness-0362-lib.mjs');
   const db = await H.base0362();
+  if (stage === '0364' && process.env.REFUND_HARNESS_STAGE !== '0364') {
+    const { read } = await import('../sql-harness-0359-lib.mjs');
+    await db.exec(read('0364_catering_refund_digest.sql'));
+  }
   await db.exec(`alter table public.users add column pin_hash text;
     alter table public.locations add column type text;
     create function public.catering_payment_attach_checkout(p_payment_id uuid, p_quote_id uuid, p_amount_cents integer, p_session_id text) returns text
@@ -761,13 +792,17 @@ export async function selfTest(log = console.log) {
         return 'already_paid'; end $$;
     grant execute on function public.catering_payment_attach_checkout(uuid, uuid, integer, text) to service_role;`);
   const query = async sql => { const res = await db.exec(sql); const withRows = res.filter(r => r.fields?.length); return withRows.length ? withRows[withRows.length - 1].rows : []; };
-  try { return await runProof(query, { log, selfTest: true }); } finally { await db.close(); }
+  try { return await runProof(query, { log, selfTest: true, stage }); } finally { await db.close(); }
 }
 
-export async function main(args = process.argv.slice(2)) {
-  if (args.length === 1 && args[0] === '--self-test') return selfTest();
+export async function main(argv = process.argv.slice(2)) {
+  const i = argv.indexOf('--stage');
+  const stage = i < 0 ? '0362' : argv[i + 1];
+  if (!['0362','0364'].includes(stage)) throw new Error('--stage must be 0362 or 0364');
+  const args = argv.filter((_, index) => i < 0 || (index !== i && index !== i + 1));
+  if (args.length === 1 && args[0] === '--self-test') return selfTest(console.log, stage);
   const ref = projectRef(args, true); // SIM ONLY: refuses prod and every other ref
-  return runProof(managementQuery(ref, process.env.SUPABASE_ACCESS_TOKEN));
+  return runProof(managementQuery(ref, process.env.SUPABASE_ACCESS_TOKEN), { stage });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   Promise.resolve().then(() => main()).then(failed => { process.exitCode = failed ? 1 : 0; }).catch(error => {

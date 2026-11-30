@@ -163,6 +163,8 @@ export interface DigestIO {
    */
   shopFacts(location: { id: string; name: string }, day: string, onSource?: (source: Promise<FactsSource>) => void): Promise<ShopDayFacts>;
   cateringFacts(today: string): Promise<CateringFacts>;
+  /** When refund reporting is enabled, these facts belong to the recipient's resolved shops. */
+  cateringRefunds?(today: string, scope: readonly (string | null)[]): Promise<Pick<CateringFacts, "refundsYesterday" | "refundDigest">>;
   /**
    * Labor money (digests round 3, PR 4): present ONLY with the switch on (`digestLaborMoneyEnabled`). Absent = no
    * pre-load, no labor-money read, no settings read, no new line; the ordinary facts load at compose as they always did.
@@ -257,6 +259,7 @@ class Run {
   /** A4-2: each shop-day's SOURCE promise (the part that may still be writing: the digest's own Toast pull). */
   private readonly sources = new Map<string, Promise<FactsSource>>();
   private readonly cateringMemo = new Map<string, Promise<CateringFacts>>();
+  private readonly refundMemo = new Map<string, ReturnType<NonNullable<DigestIO["cateringRefunds"]>>>();
   /** D-4: the shop-days (`shop|day`) whose SOURCE said the shop has no Toast connection. Written in phase 0 only. */
   private readonly laborNotConnected = new Set<string>();
   /**
@@ -869,7 +872,18 @@ class Run {
         // Loaded once per run, at the first compose (or already by phase 0 in a labor-money run).
         const facts = this.cateringFacts(day);
         const locations = this.locations.filter((l) => r.locationIds.includes(l.id));
-        return renderCateringDigest(await facts, { locations, includeUnassigned: r.allShops, showAddresses: r.addressAccess === true }, env);
+        const scope = { locations, includeUnassigned: r.allShops, showAddresses: r.addressAccess === true };
+        const common = await facts;
+        if (!this.io.cateringRefunds) return renderCateringDigest(common, scope, env);
+        const ids: Array<string | null> = locations.map((l) => l.id).sort();
+        if (scope.includeUnassigned) ids.push(null);
+        const key = JSON.stringify([day, ids]);
+        let refunds = this.refundMemo.get(key);
+        if (!refunds) {
+          refunds = this.io.cateringRefunds(day, ids);
+          this.refundMemo.set(key, refunds);
+        }
+        return renderCateringDigest({ ...common, ...await refunds }, scope, env);
       });
     }
   }

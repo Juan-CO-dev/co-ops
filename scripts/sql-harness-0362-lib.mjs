@@ -42,6 +42,9 @@ export async function base0362({ upTo = "0362", sql = M0362 } = {}) {
   await db.exec(B2_DEPENDENCIES);
   if (upTo === "0359") return db;
   await db.exec(sql);
+  if (process.env.REFUND_HARNESS_STAGE === "0364" && sql === M0362) {
+    await db.exec(read("0364_catering_refund_digest.sql"));
+  }
   return db;
 }
 

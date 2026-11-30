@@ -26,6 +26,7 @@ import { toastRingLines } from "@/lib/report-digests-toast-shared";
 import type { ShopSchedule } from "@/lib/report-digests-schedule-shared";
 import type { LaborMoneyStore } from "@/lib/report-digests-labor-shared";
 import { scheduleDays, scheduleNotAvailableLine, staffScheduledLine } from "@/lib/report-digests-staffing-compose";
+import { cateringRefundLines, cateringRefundUnavailableLine, type CateringRefundDigest } from "@/lib/report-digests-refunds-compose";
 import { digestLink, type DigestTarget, type LinkCtx, type LinkViewer } from "@/lib/report-digests-links";
 import { digestCan, type DigestAccess, type DigestCapability } from "@/lib/report-digests-access-shared";
 import { digestCounts, finishedIntro, finishIntro, finishSections, LINE_ITEMS_MAX, type SectionDraft } from "@/lib/report-digests-layout-shared";
@@ -415,6 +416,8 @@ export interface CateringFacts {
   /** status sent, live, not expired. */
   openQuotes: Array<{ id: string; locationId: string }>;
   refundsYesterday: Array<{ locationId: string | null; amountCents: number }>;
+  /** Present when the live refund source is selected, even when it could not be read. */
+  refundDigest?: CateringRefundDigest;
   /** Today's inventory readiness per shop (W4b demand vs on-hand); absent = not loaded. */
   readiness?: Record<string, Loaded<CateringReadiness>>;
   /** Today's staff per shop (stations); absent = not loaded. */
@@ -522,6 +525,7 @@ export function composeCateringSections(
   // does not hold it gets the plain board, as the section does (fix round 1, A2).
   const leadHref = (l: CateringLeadFact) => digestLink(ctx, { to: "pipeline", lead: l.id, leadShop: l.locationId }, { to: "pipeline" });
   const quotesHref = digestLink(ctx, { to: "quotes" });
+  const refundHref = f.refundDigest?.kind === "live" && f.refundDigest.panelAvailable ? quotesHref : null;
   /** The day's catering slice of Sales for this shop (ezCater ↔ Toast, the pipeline split), else the board. */
   const salesCateringHref = (shopId: string | null, day: string) =>
     shopId === null ? pipeline : digestLink(ctx, { to: "sales_catering", location: shopId, day }, { to: "pipeline" });
@@ -531,9 +535,16 @@ export function composeCateringSections(
   const time = (l: CateringLeadFact) => timeWindowLabel(l.timeWindow?.trim() || null, language) ?? t("digest.catering.time_unknown");
   const source = (s: string | null) => t(`catering.intake.source.${s && (LEAD_SOURCES as readonly string[]).includes(s) ? s : "other"}` as TranslationKey);
 
+  const refundShops = f.refundDigest?.kind === "live"
+    ? new Map(f.refundDigest.shops.map((fact) => [fact.locationId, fact]))
+    : null;
+  const unassignedRefunds = refundShops?.get(null);
   const shops: Array<{ id: string | null; name: string }> = [
     ...scope.locations,
-    ...(scope.includeUnassigned && f.leads.some((l) => l.locationId === null) ? [{ id: null, name: t("digest.catering.no_shop") }] : []),
+    ...(scope.includeUnassigned && (
+      f.leads.some((l) => l.locationId === null)
+      || (unassignedRefunds && (unassignedRefunds.chargeEventCount > 0 || unassignedRefunds.issues.some((issue) => issue.count > 0)))
+    ) ? [{ id: null, name: t("digest.catering.no_shop") }] : []),
   ];
   const sections: DigestSection[] = [];
   for (const shop of shops) {
@@ -587,11 +598,22 @@ export function composeCateringSections(
       const code = cateringOrderCode(l);
       y.push({ label: source(l.leadSource), tone: "info", href: leadHref(l), text: code ? t("digest.catering.scan_order", { ref: code, contact: who(l) }) : t("digest.catering.scan_order_nocode", { contact: who(l) }) });
     }
-    const refunds = f.refundsYesterday.filter((r) => r.locationId === shop.id);
-    if (refunds.length > 0) y.push({
-      label: t("digest.catering.issues_label"), tone: "issue", href: pipeline,
-      text: plural(t, refunds.length, "digest.catering.refunds_one", "digest.catering.refunds_other", { money: money(refunds.reduce((a, r) => a + r.amountCents, 0)) }),
-    });
+    if (f.refundDigest === undefined) {
+      const refunds = f.refundsYesterday.filter((r) => r.locationId === shop.id);
+      if (refunds.length > 0) y.push({
+        label: t("digest.catering.issues_label"), tone: "issue", href: pipeline,
+        text: plural(t, refunds.length, "digest.catering.refunds_one", "digest.catering.refunds_other", { money: money(refunds.reduce((a, r) => a + r.amountCents, 0)) }),
+      });
+    }
+    const refundGroups = new Map<string, DigestLine[]>();
+    const refundShop = refundShops?.get(shop.id);
+    if (refundShop && f.refundDigest?.kind === "live") {
+      for (const line of cateringRefundLines(refundShop, language, refundHref, f.refundDigest.coverage, f.refundDigest.panelAvailable)) {
+        const group = refundGroups.get(line.label);
+        if (group) group.push(line);
+        else refundGroups.set(line.label, [line]);
+      }
+    }
     const overdue = leads.filter((l) => OPEN.has(l.stage) && l.followUpDate !== null && l.followUpDate < f.today);
     if (overdue.length > 0) y.push({ label: t("digest.catering.issues_label"), tone: "issue", href: followUpsHref, text: plural(t, overdue.length, "digest.catering.overdue_followups_one", "digest.catering.overdue_followups_other") });
     // "Needs action" opens the board's follow-ups list when this shop has one due (the board lists every follow-up
@@ -753,6 +775,9 @@ export function composeCateringSections(
       text: t("digest.catering.cross_check.orphans", { n: orphans.length, money: money(orphans.reduce((sum, o) => sum + o.amount_cents, 0)) }) });
     const drafts: SectionDraft[] = [
       { title: `${shop.name} · ${t("digest.catering.yesterday", { date: formatDateLabel(yesterday, language) })}`, lines: y, href: salesCateringHref(shop.id, yesterday) },
+      ...Array.from(refundGroups, ([label, lines]) => ({
+        title: `${shop.name} · ${label}`, lines, cap: lines.length, href: refundHref,
+      })),
       { title: `${shop.name} · ${t("digest.catering.today", { date: formatDateLabel(f.today, language) })}`, lines: outlook(f.today, "digest.catering.none_today", "digest.catering.today_label"), href: bookedHref(shop.id, f.today) },
       { title: `${shop.name} · ${t("digest.catering.tomorrow", { date: formatDateLabel(tomorrow, language) })}`, lines: outlook(tomorrow, "digest.catering.none_tomorrow", "digest.catering.tomorrow_label"), href: bookedHref(shop.id, tomorrow) },
       { title: `${shop.name} · ${t("digest.catering.needs_action")}`, lines: action, href: actionHref },
@@ -779,7 +804,7 @@ export function renderCateringDigest(
     subject: t("digest.catering.subject", { date, yesterday: sums.reduce((a, s) => a + s.ran, 0), today: sums.reduce((a, s) => a + s.today, 0) }),
     heading: t("digest.catering.heading", { date }),
     preheader: t("digest.catering.preheader"),
-    intro: [], sections,
+    intro: f.refundDigest?.kind === "unavailable" ? [cateringRefundUnavailableLine(env.language)] : [], sections,
     cta: { label: t("digest.cta.open_pipeline"), url: digestLink({ baseUrl: env.baseUrl, viewer: env.viewer }, { to: "pipeline" }) },
   });
 }
