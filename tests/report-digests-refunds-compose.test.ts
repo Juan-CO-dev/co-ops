@@ -100,7 +100,7 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
       const key = count === 1 ? "digest.catering.refund.first_observed_success_one" : "digest.catering.refund.first_observed_success_other";
       expect(body).toContain(translated(key, count));
       expect(body).toContain(dontRefund);
-      expect(body).toContain(lexicon["digest.catering.refund.observation_limited"]);
+      expect(body).not.toContain(lexicon["digest.catering.refund.observation_limited"]);
       expect(body).not.toContain(lexicon["digest.catering.refund.money_label"]);
       expect(body).not.toContain(formatCents(0, language));
     }
@@ -122,11 +122,21 @@ describe.each(locales)("live refund digest ($language)", ({ language, lexicon, e
     const next = live([shop({ issues: [{ kind: "mirror_discovery_succeeded", count }] })], noticesOff);
     for (const body of mail(language, next, scope, "2026-10-08")) {
       expect(body).toContain(translated(key, count));
-      expect(body).toContain(lexicon["digest.catering.refund.notices_paused"]);
+      expect(body).not.toContain(lexicon["digest.catering.refund.notices_paused"]);
       expect(body).toContain(dontRefund);
       expect(body).not.toContain(failure);
       expect(body).not.toContain(lexicon["digest.catering.refund.money_label"]);
       expect(body).not.toMatch(/nothing was refunded|no se reembolsó nada/i);
+    }
+  });
+
+  it.each(["paused", "limited"] as const)("only prints %s coverage and paused notices for the shop with refund dollars", (observation) => {
+    const shops = [shop(), shop({ locationId: B.id, chargeEventCount: 1, chargeEventCents: 25 })];
+    for (const body of mail(language, live(shops, { observation, noticesOn: false }), { locations: [A, B], includeUnassigned: false })) {
+      expect(body).not.toContain(`${A.name} · ${lexicon["digest.catering.refund.coverage_label"]}`);
+      expect(body).toContain(`${B.name} · ${lexicon["digest.catering.refund.coverage_label"]}`);
+      expect(body.split(lexicon[`digest.catering.refund.observation_${observation}`])).toHaveLength(2);
+      expect(body.split(lexicon["digest.catering.refund.notices_paused"])).toHaveLength(2);
     }
   });
 

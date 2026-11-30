@@ -109,10 +109,10 @@ export function cateringRefundLines(
     });
   }
 
-  if (coverage.observation !== "active") {
+  if (shop.chargeEventCents > 0 && coverage.observation !== "active") {
     lines.push({ label: coverageLabel, tone: "info", unknown: true, href, text: t(`digest.catering.refund.observation_${coverage.observation}`) });
   }
-  if (!coverage.noticesOn) {
+  if (shop.chargeEventCents > 0 && !coverage.noticesOn) {
     lines.push({ label: coverageLabel, tone: "info", unknown: true, href, text: t("digest.catering.refund.notices_paused") });
   }
 
