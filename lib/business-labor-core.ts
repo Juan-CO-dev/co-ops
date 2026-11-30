@@ -129,6 +129,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const latest = (...days: string[]) => [...days].sort().at(-1)!;
 
+function isRequiredCents(value: unknown): boolean {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0;
+  return typeof value === "string" && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
 function deepFreeze<T>(v: T): T {
   if (v && typeof v === "object" && !Object.isFrozen(v)) {
     Object.freeze(v);
@@ -147,7 +152,10 @@ function reads(deps: LaborCoreDeps, locationId: string) {
   const laborCost = async (g: Gate, from: string, to: string): Promise<LaborCostRow | null> => {
     const r = await readEvery<Record<string, unknown>>(g, (a, z) =>
       preloadRequest(sb.rpc("fact_labor_cost", { p_location_id: locationId, p_from: from, p_to: to, p_wage_fallback: wageFallback }, { count: "exact" }).range(a, z), g.stage), rpcError);
-    return r[0] ? toLaborCostRow(r[0]) : null;
+    const row = r[0];
+    if (!row) return null;
+    if (!isRequiredCents(row.hourly_straight_cents) || !isRequiredCents(row.ot_premium_cents)) throw new Refused();
+    return toLaborCostRow(row);
   };
   /** ONE week's current fingerprint, its own promise (§13.2.5): an error or anything but a non-empty string is null. */
   const fingerprint = async (g: Gate, week: string): Promise<string | null> => {

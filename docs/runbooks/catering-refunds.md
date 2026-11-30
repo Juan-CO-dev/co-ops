@@ -459,14 +459,14 @@ To roll back, Juan unsets `CATERING_REFUND_DIGEST` and redeploys the serving env
 
 0364 checks function fingerprints. If a later migration re-emits a pinned function body, update its fingerprint in the same change and verify both the digest reader and B1's create readiness gate on sim before rollout. A mismatch can make the digest unavailable and block refund creation even with the digest switch off. Check a scoped read with `catering_refund_digest_facts` and confirm `catering_refund_parts_ready()` returns true without issuing a production refund.
 
-Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Before paying another way, staff should check the refund panel when available. When the panel is off, check with the person who issued the refund in Stripe.
+Daily dollars use positive 0333 cumulative deltas by event date in Eastern time. A late event can revise a rerun of its own date or a later delta. A refund observed only by polling can contribute zero dollars here. Stripe's cumulative charge behavior after a failed refund is unverified. Before paying another way, staff should check the refund panel when available. When the panel is off, check with the person who issued the refund in Stripe. For requests reserved but not sent or still awaiting verification, ask someone with access to Stripe what happened to each request.
 
 Observed statuses can miss changes between scans or while notices are off. A failure or cancellation appears on its observed edge day. Another successful refund on the same payment calls for verification before reimbursement. Recent successful app requests with a baseline receipt decision appear on the decision day. Older baseline decisions share one coverage count. Dates for baseline receipts are the occurrence creation time, since those rows carry no observed_at. Open reservations and delivery obligations reflect the database snapshot at the check.
 
 The current quote determines the shop. An occurrence with an empty or mismatched shop contributes one standing attribution count until the shop agrees for recipients authorized for that quote. Empty scope returns zero shops. Only an all-shop recipient includes unassigned quotes. On an integrity, scope or transport failure, the other digest sections continue. Staff see one instruction based on panel availability.
 
-- Panel on — “We couldn't load yesterday's refund figures. Before reimbursing a customer, open that order's refund panel and check whether its refund failed or was canceled.”
-- Panel off — “We couldn't load yesterday's refund figures. Before reimbursing a customer, confirm with the person who issued that order's refund in Stripe whether it failed or was canceled.”
+- Panel on — “We couldn't load yesterday's refund figures. Before reimbursing a customer, open that order's refund panel and check whether any refunds failed or were canceled.”
+- Panel off — “We couldn't load yesterday's refund figures. Before reimbursing a customer, confirm with the person who issued that order's refunds in Stripe whether any failed or were canceled.”
 
 #### Standing items staff may see again
 
