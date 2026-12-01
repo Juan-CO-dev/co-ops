@@ -30,8 +30,10 @@ import {
   type GmSettingsResult, type HourlyLaborFacts, type LaborMoneyIO, type RoleLaborFacts,
 } from "@/lib/report-digests-labor-shared";
 import { createServiceRoleClientWithFetch } from "@/lib/supabase-server";
+import type { createClosingLaborReader } from "@/lib/report-digests-closing-labor";
 
 export interface LaborMoneyDeps {
+  closing?: typeof createClosingLaborReader;
   /** Default: `process.env` (the factory is called from buildIO, which is where the digest reads env). */
   env?: Readonly<Record<string, string | undefined>>;
   /** A REAL advancing clock in ms. Default: `performance.now()` (monotonic). */
@@ -85,6 +87,7 @@ export function buildLaborMoneyIO(deps: LaborMoneyDeps = {}): LaborMoneyIO | nul
 
   return {
     clock,
+    ...(deps.closing ? { closing: deps.closing(client, wageFallback) } : {}),
     ...(deps.timers ? { timers: deps.timers } : {}),
 
     /** Phase A: ONE read of the GM visibility settings on the piece's own (cutoff) stage. Never throws. */

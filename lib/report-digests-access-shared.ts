@@ -27,10 +27,11 @@
  * | `published_staffing` | DIGEST ONLY (a): MoO / Owner / CGS at a delivered shop; GM, AGM, prep or    | 2026-11-27 | the digest's day |
  * |                      | catering manager at an own delivered shop; shift lead the same, catering    |            |                  |
  * |                      | digest only                                                                 |            |                  |
- * | `labor_hourly`       | LABOR MONEY (PR 4, behind DIGEST_LABOR_MONEY): the business report's own    | app's own  | finished spans   |
- * | `labor_loaded`       | access of this recipient (`business`: MoO / Owner / CGS everything; a GM    |            | only, never the  |
- * | `labor_cost_by_role` | what the MoO+ settings hold), at a shop the report would open for them, on  |            | digest's day     |
- * |                      | the shop or unified digest only                                             |            |                  |
+ * | `labor_hourly`       | DIGEST_LABOR_MONEY: business report hourly access, GM at an own delivered  | 2026-11-30 | closing day,     |
+ * |                      | shop and MoO / Owner / CGS at each delivered shop, shop or unified digest  |            | prior day, and   |
+ * |                      |                                                                             |            | finished spans   |
+ * | `labor_loaded`       | Same shop and delivery scope, with fully loaded access from the report     | app's own  | finished spans   |
+ * | `labor_cost_by_role` | Same shop and delivery scope, with person cost access from the report      | app's own  | finished day     |
  *
  * "Own shop" for a digest-only grant = the shop is in `digest.shops` AND in the viewer's active memberships;
  * for MoO / Owner / CGS the shop is in `digest.shops`. "all" and "no shop set" are never a shop for a
@@ -126,8 +127,8 @@ export function digestCan(access: DigestAccess | null | undefined, capability: D
       if (!ownDelivered(withDigest, locationId)) return false;
       return STAFFING_OWN_SHOP.includes(role) || (role === "shift_lead" && withDigest.digest.kind === "catering");
     }
-    // LABOR MONEY (PR 4): the business report's own access of this recipient, never a second opinion. Finished spans
-    // only; on the shop or unified digest; at a delivered shop the report would open for them.
+    // Business report access at a delivered shop on the shop or unified digest. Hourly access covers the closing
+    // business date and preceding business date estimates as well as the finished spans.
     case "labor_hourly": case "labor_loaded": case "labor_cost_by_role": {
       const b = access.business;
       if (!b || !withDigest || !role) return false;

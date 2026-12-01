@@ -647,11 +647,11 @@ function composeLaborSection(c: Ctx, v: ShopV2Facts): { lines: DigestLine[]; sta
 
 /**
  * The Labor section WITH the labor-money lines (digests round 3, PR 4; plan §3.7 as amended by §11.2.1): status line ·
- * F1 · scheduled vs worked (PR 2) · F2 · hours by job · who worked · Toast overtime flags · F3 · F4 · F5. PR 2's
- * `laborSectionLines` is taken AS IT IS and the money lines are inserted around it, so every existing line keeps its
+ * closing day · previous business day · F1 · scheduled vs worked (PR 2) · F2 · hours by job · who worked · Toast
+ * overtime flags · F3 · F4 · F5. The money lines are inserted around PR 2's lines, so every existing line keeps its
  * text and relative order; a line that does not exist (no Toast labor for D, no schedule) is simply not in the list.
  * `laborMoney` absent or null = not a labor-money run: exactly PR 2's lines (the switch-off byte identity). The
- * money lines do not depend on today's Toast state, and each carries its own `needs` (finishSection cuts them).
+ * money lines use the sealed store and each carries its own `needs` for finishSection.
  */
 export function laborSectionWithMoney(c: Ctx, v: ShopV2Facts, laborMoney: LaborMoneyStore | null | undefined): DigestLine[] {
   const { lines: sec, status } = composeLaborSection(c, v);
@@ -672,7 +672,7 @@ export function laborSectionWithMoney(c: Ctx, v: ShopV2Facts, laborMoney: LaborM
   const staffing = sec.find((l) => l.needs === "published_staffing") ?? null;
   const rest = sec.filter((l) => l !== status && l !== staffing);
   const opt = (l: DigestLine | null): DigestLine[] => (l ? [l] : []);
-  return [...opt(status), money.f1, ...opt(staffing), ...opt(money.f2), ...rest, ...opt(money.f3), money.f4, ...opt(money.f5)];
+  return [...opt(status), ...money.closing, money.f1, ...opt(staffing), ...opt(money.f2), ...rest, ...opt(money.f3), money.f4, ...opt(money.f5)];
 }
 
 // ── Labor (Toast time entries, D) ── appended to lib/report-digests-v2-compose.ts ────────────

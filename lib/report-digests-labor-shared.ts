@@ -4,7 +4,8 @@
  *
  * WHAT IT IS. With the switch on, the shop digest and the unified digest gain finished-span labor-money lines (the
  * latest final day, the payroll week so far, the last full payroll week, fully loaded, cost by role) for the people the
- * business report itself would show them to. NOTHING here is about today: day D never carries money.
+ * business report itself would show them to. Hourly-cost holders can also receive the closing and previous
+ * business dates' verified closed-shift hours and provisional hourly cost at straight time.
  *
  * THE SWITCH. `DIGEST_LABOR_MONEY=1` AND the business report's own three switches. Off = no labor-money read, no
  * settings read, no new line: every byte and every call order of the digests is what it was.
@@ -63,6 +64,25 @@ export function laborBusinessAccess(role: string, settings: GmSettingsResult | n
 
 // ── The loaders' contract and the sealed store ──────────────────────────────────────────────────
 
+export type ClosingLaborCost =
+  | { kind: "priced"; cents: number }
+  | { kind: "salary" }
+  | { kind: "withheld"; links: number; wages: number; conflicts: number; unverified: boolean };
+
+/** The complete projection available to a composer. Missing population evidence is represented by a missing entry. */
+export interface SealedLaborValue {
+  observedAt: string;
+  state: "empty" | "auto" | "paid_unverified" | "no_closed" | "verified";
+  automaticCount: number;
+  closedHours: number | null;
+  openPeople: number;
+  openShifts: number;
+  openNames: readonly string[] | null;
+  cost: ClosingLaborCost;
+}
+
+export const laborClosingKey = (locationId: string, day: string) => `closing|${locationId}|${day}`;
+
 /** `DigestIO.laborMoney`: present only with the switch on. The engine runs these as pieces of ONE pre-load. */
 export interface LaborMoneyIO {
   /** A REAL advancing clock in ms (never `io.now`, which is a fixed date). */
@@ -72,12 +92,15 @@ export interface LaborMoneyIO {
   settings(): PreloadPiece<GmSettingsResult>;
   /** Phase B: one shop and business day. */
   hourly(locationId: string, day: string): PreloadPiece<HourlyLaborFacts>;
+  closing?(locationId: string, day: string, needsNames: boolean): PreloadPiece<SealedLaborValue | null>;
   /** Phase C: that shop and day's cost by role, from the hourly facts' `roleStep`. */
   roles(locationId: string, day: string, hourly: HourlyLaborFacts): PreloadPiece<RoleLaborFacts>;
 }
 
 /** The sealed, read-only result of a run's pre-load, as the composers see it. Never written onto the shop facts. */
 export interface LaborMoneyStore {
+  closing?(locationId: string, day: string): SealedLaborValue | null;
+  closingToday?: string;
   /** null = no entry (never loaded, cut, or the pre-load did not run): a holder reads "Labor cost not available". */
   hourly(locationId: string, day: string): HourlyLaborFacts | null;
   /** null = no entry: a holder of cost by role reads "Cost by role not available". */
@@ -91,9 +114,13 @@ export interface LaborMoneyStore {
 }
 
 /** `notConnected`: the run's `shop|day` keys whose own Toast pull found no connection (copied: the store never moves). */
-export function laborMoneyStore(results: PreloadResults, notConnected: ReadonlySet<string> = new Set()): LaborMoneyStore {
+export function laborMoneyStore(results: PreloadResults, notConnected: ReadonlySet<string> = new Set(), closingToday?: string): LaborMoneyStore {
   const none = new Set(notConnected);
   return {
+    ...(closingToday ? {
+      closingToday,
+      closing: (locationId: string, day: string) => preloadValue<SealedLaborValue>(results, laborClosingKey(locationId, day)),
+    } : {}),
     hourly: (locationId, day) => preloadValue<HourlyLaborFacts>(results, laborHourlyKey(locationId, day)),
     roles: (locationId, day) => preloadValue<RoleLaborFacts>(results, laborRolesKey(locationId, day)),
     notConnected: (locationId, day) => none.has(`${locationId}|${day}`),

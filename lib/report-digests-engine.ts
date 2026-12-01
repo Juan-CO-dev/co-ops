@@ -80,7 +80,7 @@ import type { BusinessAccess } from "@/lib/business-access-shared";
 import { definePreload, preloadValue, REAL_PRELOAD_TIMERS, type PreloadPhase, type PreloadPiece, type PreloadResults } from "@/lib/preload-runner";
 import {
   LABOR_HOURLY_CAP_MS, LABOR_PRELOAD_BUDGET_MS, LABOR_ROLE_CAP_MS, LABOR_SETTINGS_CAP_MS, LABOR_SETTINGS_KEY, ORDINARY_FACTS_BUDGET_MS_PER_DAY,
-  laborBusinessAccess, laborHourlyKey, laborMoneyStore, laborRolesKey,
+  laborBusinessAccess, laborClosingKey, laborHourlyKey, laborMoneyStore, laborRolesKey,
   type GmSettingsResult, type HourlyLaborFacts, type LaborMoneyIO, type LaborMoneyStore,
 } from "@/lib/report-digests-labor-shared";
 export type { ComposedSend, EmailAttachment, PackageIO };
@@ -808,8 +808,33 @@ class Run {
         // Phase B: the hourly facts of every shop and day a due recipient holds, all started together.
         {
           name: "hourly", maxCapMs: LABOR_HOURLY_CAP_MS,
-          pieces: (sealed, d) => this.laborHolders(d, access(sealed), "labor_hourly")
-            .map(({ locationId, day }) => keyed(laborHourlyKey(locationId, day), lm.hourly(locationId, day))),
+          pieces: (sealed, d) => {
+            const holders = this.laborHolders(d, access(sealed), "labor_hourly");
+            const pieces = holders.map(({ locationId, day }) => keyed(laborHourlyKey(locationId, day), lm.hourly(locationId, day)));
+            const closing = lm.closing;
+            if (!closing) return pieces;
+            // The earlier date in a tick can be both a closing date and the next envelope's previous day.
+            const dates = new Map<string, { locationId: string; day: string; needsNames: boolean }>();
+            for (const { locationId, day } of holders) {
+              const previous = addDays(day, -1);
+              const previousKey = laborClosingKey(locationId, previous);
+              if (!dates.has(previousKey)) dates.set(previousKey, { locationId, day: previous, needsNames: false });
+              dates.set(laborClosingKey(locationId, day), { locationId, day, needsNames: true });
+            }
+            for (const [key, entry] of dates) {
+              pieces.push({
+                key, capMs: LABOR_HOURLY_CAP_MS,
+                start(ctx) {
+                  try {
+                    return closing(entry.locationId, entry.day, entry.needsNames).start(ctx);
+                  } catch {
+                    return { done: Promise.resolve(), snapshot: () => null };
+                  }
+                },
+              });
+            }
+            return pieces;
+          },
         },
         // Phase C: cost by role, only where a due recipient holds it AND the hourly facts hold a usable latest final day.
         {
@@ -825,7 +850,7 @@ class Run {
       const sealed = await definePreload({ phases, budgetMs: LABOR_PRELOAD_BUDGET_MS }).run({ sources, due: moneyDue, clock: lm.clock, timers: lm.timers });
       this.labor = {
         // D-4: the store also answers which shop-days are not applicable (a copy: phase 0 is over, nothing moves).
-        store: laborMoneyStore(sealed, this.laborNotConnected),
+        store: laborMoneyStore(sealed, this.laborNotConnected, lm.closing ? etClock(this.io.now).day : undefined),
         // Normally decided inside the pre-load. If it never got that far (it threw before phase A was sealed), the
         // settings are unknown: a GM gets nothing; MoO / Owner / CGS need no settings.
         access: decided ?? this.laborAccess(moneyDue, sealed),
