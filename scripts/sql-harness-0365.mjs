@@ -117,6 +117,17 @@ try {
   assert.notEqual(changed, predecessor.definition);
   const driftError = '0365: 0293 shop apply body, attributes or EXECUTE grants drifted';
   await assertPreflightRefuses(changed, driftError, 'predecessor body drift');
+  await db.exec(changed);
+  const drifted = await catalog();
+  try {
+    await assert.rejects(() => db.exec(migration), { code: 'P0001', message: driftError });
+  } finally {
+    await db.exec('rollback');
+  }
+  assert.deepEqual(await catalog(), drifted);
+  await db.exec(predecessor.definition);
+  console.log('ok   whole migration refuses predecessor body drift and preserves the drifted catalog');
+
   await assertPreflightRefuses('grant execute on function ' + signature + ' to authenticated',
     driftError, 'authenticated EXECUTE');
   await assertPreflightRefuses('alter function ' + signature + ' security invoker', driftError, 'SECURITY INVOKER');
@@ -127,12 +138,22 @@ try {
   const visibilityError = '0365: shop apply definer must see every account mapping';
   await assertPreflightRefuses('alter table public.vendor_location_accounts force row level security',
     visibilityError, 'forced account RLS');
+  const bypassDefiner = 'create role binding_definer_fixture bypassrls; ' +
+    'alter function ' + signature + ' owner to binding_definer_fixture;';
   for (const privilege of ['select', 'update']) {
     await assertPreflightRefuses(
-      'create role binding_definer_fixture bypassrls; alter function ' + signature + ' owner to binding_definer_fixture; ' +
-      'grant ' + privilege + ' on public.vendor_location_accounts to binding_definer_fixture',
+      bypassDefiner + ' grant ' + privilege + ' on public.vendor_location_accounts to binding_definer_fixture',
       visibilityError, 'BYPASSRLS definer with only ' + privilege.toUpperCase());
   }
+  await db.exec('begin');
+  try {
+    await db.exec(bypassDefiner + ' grant select, update on public.vendor_location_accounts to binding_definer_fixture');
+    await db.exec(preflight);
+  } finally {
+    await db.exec('rollback');
+  }
+  assert.deepEqual(await catalog(), predecessor);
+  console.log('ok   preflight accepts BYPASSRLS definer with SELECT and UPDATE');
 
   const indexError = '0365: expected valid unique vendor_location_accounts_active_number_ix';
   const dropIndex = 'drop index public.vendor_location_accounts_active_number_ix';
@@ -222,6 +243,20 @@ try {
   assert.deepEqual(await one(`select location_id, recorded_by from vendor_price_history where id = $1`,
     [stored.ops[0].new_ids[0]]), { location_id: shop, recorded_by: actor });
   assert.equal(await countPrices(), prices + 1);
+
+  // Stage a fresh invoice binding each time to capture the latest price and
+  // exercise the account lock. The sim two-session script proves the temporary 5000 ms value.
+  for (const timeout of ['0', '5000ms', '8s']) {
+    const batch = await stageBinding({ [editedAccount]: null, [ownAccount]: shop });
+    await db.exec(`set lock_timeout = '${timeout}'`);
+    const callerTimeout = await one('show lock_timeout');
+    await db.exec('begin');
+    assert.equal((await apply(batch))._audit, true);
+    assert.deepEqual(await one('show lock_timeout'), callerTimeout);
+    await db.exec('commit');
+    console.log(`ok   binding apply succeeds and restores caller lock_timeout ${timeout}`);
+  }
+
   await db.query(`update vendor_location_accounts set active = false
     where vendor_id = $1 and account_number = $2 and active`, [vendor, ownAccount]);
   const applied = await state(selected);
