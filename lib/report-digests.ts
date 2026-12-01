@@ -21,6 +21,7 @@ import { listReports } from "@/lib/reports-hub";
 import { loadShopV2Facts } from "@/lib/report-digests-v2";
 import { createScheduleReader } from "@/lib/report-digests-schedule";
 import { buildLaborMoneyIO } from "@/lib/report-digests-labor";
+import { createClosingLaborReader } from "@/lib/report-digests-closing-labor";
 import type { ScheduleReader, ShopSchedule } from "@/lib/report-digests-schedule-shared";
 import { selectAllRows } from "@/lib/supabase-paginate";
 import { refundEventAmounts, type RefundEventRow } from "@/lib/catering/refund-events-shared";
@@ -684,7 +685,7 @@ export function buildIO(now: Date): DigestIO {
   // ONE schedule reader per run, shared by the shop and the catering loaders (S6): it memoizes by company and
   // window, so a window is read once however many shops, recipients and digests need it.
   const schedule = createScheduleReader(sb);
-  const laborMoney = buildLaborMoneyIO();
+  const laborMoney = buildLaborMoneyIO({ closing: createClosingLaborReader });
   const refundsLoadedPerRecipient = process.env.CATERING_REFUND_DIGEST === "1";
   return {
     now,

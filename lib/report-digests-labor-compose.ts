@@ -1,6 +1,6 @@
 /**
- * Digest LABOR MONEY lines F1–F5 (digests round 3, PR 4; plan §3.3 as amended by §11.2): the finished-span labor
- * money of the shop digest and of each shop of the unified digest, in the Labor section. PURE: facts in, lines out.
+ * The provisional closing and previous-day estimates and finished-span labor figures for the shop digest and
+ * each shop of the unified digest. PURE: facts in, lines out.
  *
  * THE TWO WAYS THIS FAILS, AND WHY IT CANNOT HERE:
  *   1. A money group a recipient may not see. Every line carries ONE `needs` (F1–F3 `labor_hourly`, F4
@@ -8,7 +8,7 @@
  *      never asks a role, a level, a setting or a shop.
  *   2. A count moved by a hidden line. A line's tone and `unknown` mark travel with the line, so a cut line takes its
  *      issue, its `?` and its place in "and N more" with it. The lines are composed from the sealed store alone,
- *      independently of today's Toast state (a failed pull for D leaves every money line as it is).
+ *      with separate proof for the provisional estimates and each finished span.
  *
  * FIGURES ARE NEVER FORMATTED HERE (plan §3.6): every number is a `Figure` from lib/report-digests-labor-view.ts and is
  * printed ONLY through `figureText(figure, figureFormatFor(language), { short: true })`, which carries its state ("so
@@ -17,8 +17,8 @@
  *
  * FAILURES ARE ISOLATED BY PART (L7): each of F1 / F2 / F3 is judged from its OWN part, so one failed span never
  * moves another line. One wording per failure: "Labor cost not available" (an hourly part), "Cost by role not
- * available" (the role part), "Labor figures are updating" (a week that is not usable). No hourly entry at all = ONE
- * "not available" line for the hourly lines and one for fully loaded (and F5's own sentence), nothing else.
+ * available" (the role part), "Labor figures are updating" (a week that is not usable). Without an hourly entry, the finished spans use one
+ * "not available" line for hourly money, one for fully loaded, and F5's own sentence.
  *
  * NOT APPLICABLE IS NOT A FAILURE (fix round 2, CC ruling D-4): a shop with no Toast connection has ONE line, "Toast is
  * not connected for this shop", for everyone who holds hourly labor money there (the floor of all three capabilities).
@@ -27,24 +27,115 @@
 import { figureKindOf, figureText, type Figure } from "@/lib/business-figure-shared";
 import { figureFormatFor } from "@/lib/business-figure-format";
 import type { LaborView } from "@/lib/business-view-shared";
-import { formatDateLabel } from "@/lib/i18n/format";
+import { formatDateLabel, formatTime } from "@/lib/i18n/format";
 import { serverT } from "@/lib/i18n/server";
 import type { Language, TranslationKey } from "@/lib/i18n/types";
 import type { DigestLine, DigestTone } from "@/lib/report-digests-compose";
 import type { DigestCapability } from "@/lib/report-digests-access-shared";
-import type { LaborMoneyStore, LaborTarget } from "@/lib/report-digests-labor-shared";
-import { laborMoneyView, type LaborSpanView, type RoleBucketView, type SpanPartView } from "@/lib/report-digests-labor-view";
+import type { ClosingLaborCost, LaborMoneyStore, LaborTarget, SealedLaborValue } from "@/lib/report-digests-labor-shared";
+import { closingLaborView, laborMoneyView, type LaborSpanView, type RoleBucketView, type SpanPartView } from "@/lib/report-digests-labor-view";
 import { digestLink, type DigestTarget, type LinkViewer } from "@/lib/report-digests-links";
+import { addDays, etClock } from "@/lib/report-digests-shared";
 
 type Tr = (key: TranslationKey, params?: Record<string, string | number>) => string;
 export interface LaborMoneyCtx { language: Language; baseUrl: string; locationId: string; day: string; viewer?: LinkViewer | null }
 
 /** The F1–F5 lines, each already in its own slot of the Labor section (lib/report-digests-v2-compose.ts places them). */
-export interface LaborMoneyLines { f1: DigestLine; f2: DigestLine | null; f3: DigestLine | null; f4: DigestLine; f5: DigestLine | null }
+export interface LaborMoneyLines {
+  closing: DigestLine[];
+  f1: DigestLine;
+  f2: DigestLine | null;
+  f3: DigestLine | null;
+  f4: DigestLine;
+  f5: DigestLine | null;
+}
 
 const HOURLY: DigestCapability = "labor_hourly";
 const LOADED: DigestCapability = "labor_loaded";
 const ROLES: DigestCapability = "labor_cost_by_role";
+
+type ClosingKey = Extract<TranslationKey, `digest.labor_money.closing.${string}`> extends `digest.labor_money.closing.${infer Key}` ? Key : never;
+type ClosingTranslate = (key: ClosingKey, params?: Record<string, string | number>) => string;
+type ClosingPlural = "auto" | "previous_open" | "check_open" | "named_open" | "unnamed_open" | "links" | "wages" | "conflicts";
+
+function closingCount(t: ClosingTranslate, key: ClosingPlural, n: number, params?: Record<string, string | number>) {
+  return t(`${key}_${n === 1 ? "one" : "other"}`, { ...params, n });
+}
+
+function withheldCostWords(t: ClosingTranslate, cost: Extract<ClosingLaborCost, { kind: "withheld" }>): string[] {
+  const words = [t("cost_unavailable")];
+  for (const key of ["links", "wages", "conflicts"] as const) {
+    if (cost[key] > 0) words.push(closingCount(t, key, cost[key]));
+  }
+  if (cost.unverified) words.push(t("pricing_unverified"));
+  return words;
+}
+
+function closingDayLine(ctx: LaborMoneyCtx, value: SealedLaborValue | null, day: string, relative: boolean): DigestLine {
+  const t: ClosingTranslate = (key, params) => serverT(ctx.language, `digest.labor_money.closing.${key}`, params);
+  const today = day === ctx.day;
+  const date = (d: string) => formatDateLabel(d, ctx.language);
+  const label = t(today ? (relative ? "today" : "day") : (relative ? "yesterday" : "previous"), { date: date(day) });
+  const words = today ? [t("incomplete")] : [];
+  const line = (unknown = false): DigestLine => ({
+    label, text: words.join(" "), tone: "info", href: null, needs: HOURLY, ...(unknown ? { unknown: true } : {}),
+  });
+  if (value === null) {
+    words.push(t("unverified"));
+    return line(true);
+  }
+  if (value.state === "empty") {
+    words.push(t("empty"));
+    return line();
+  }
+
+  const observedDay = etClock(new Date(value.observedAt)).day;
+  const clock = formatTime(value.observedAt, ctx.language);
+  const time = observedDay === day ? clock : `${date(observedDay)} · ${clock}`;
+  if (!today && value.state !== "auto" && value.openShifts > 0) {
+    words.push(closingCount(t, "previous_open", value.openPeople, { time }), closingCount(t, "check_open", value.openShifts), t("wait"));
+    return line();
+  }
+
+  let unknown = false;
+  const fmt = figureFormatFor(ctx.language);
+  const view = closingLaborView(value);
+  if (value.state === "auto") {
+    words.push(closingCount(t, "auto", value.automaticCount));
+    unknown = true;
+  } else if (value.state === "no_closed") {
+    words.push(t("no_closed"));
+  } else if (value.state === "paid_unverified" || view.hours === null) {
+    words.push(t("paid_unverified"));
+    unknown = true;
+  } else {
+    const fmtHours = { ...fmt, hours: (minutes: number) => fmt.count(minutes / 60) };
+    words.push(t(today ? "closed_hours" : "all_hours", { hours: figureText(view.hours, fmtHours, { short: true }) }));
+    if (view.cost !== null) words.push(t("cost", { cost: figureText(view.cost, fmt, { short: true }) }));
+    if (value.cost.kind === "salary") words.push(t(value.openShifts > 0 ? "closed_salary" : "salary"));
+    if (value.cost.kind === "withheld") {
+      words.push(...withheldCostWords(t, value.cost));
+      unknown = true;
+    }
+  }
+  if (today && value.openShifts > 0) {
+    if (value.openNames === null) {
+      words.push(closingCount(t, "unnamed_open", value.openPeople, { time }));
+      unknown = true;
+    } else {
+      words.push(closingCount(t, "named_open", value.openShifts, { time, names: value.openNames.join(", ") }));
+    }
+  }
+  return line(unknown);
+}
+
+function closingDayLines(ctx: LaborMoneyCtx, store: LaborMoneyStore, finalDay: string | null): DigestLine[] {
+  if (!store.closing) return [];
+  const prior = addDays(ctx.day, -1);
+  const relative = store.closingToday === ctx.day;
+  const days = prior === finalDay ? [ctx.day] : [ctx.day, prior];
+  return days.map((day) => closingDayLine(ctx, store.closing?.(ctx.locationId, day) ?? null, day, relative));
+}
 
 /**
  * A figure that is not whole (a dash, or "so far") makes its line UNKNOWN: unknown is never zero, never "All good". A
@@ -120,12 +211,15 @@ export function laborMoneyLines(ctx: LaborMoneyCtx, store: LaborMoneyStore | nul
     t(p.kind === "updating" ? updating : "digest.labor_money.not_available");
 
   const view = laborMoneyView(store.hourly(ctx.locationId, ctx.day), store.roles(ctx.locationId, ctx.day));
+  const finalDay = view.hourly?.latestFinalDay;
+  const closing = closingDayLines(ctx, store, finalDay?.kind === "ok" ? finalDay.span.to : null);
   const rolesLabel = t("digest.labor_money.roles_label_plain");
   const rolesNotAvailable = line(ROLES, rolesLabel, t("digest.labor_money.roles_not_available"), { unknown: true });
 
   // No hourly entry (never loaded, cut, or the pre-load did not run): ONE line per capability, nothing else.
   if (view.hourly === null) {
     return {
+      closing,
       f1: line(HOURLY, t("digest.labor_money.label"), t("digest.labor_money.not_available"), { unknown: true }),
       f2: null, f3: null,
       f4: line(LOADED, t("reports.business.card.fully_loaded"), t("digest.labor_money.not_available"), { unknown: true }),
@@ -216,5 +310,5 @@ export function laborMoneyLines(ctx: LaborMoneyCtx, store: LaborMoneyStore | nul
       { unknown: roles.buckets.some((b) => notWhole(b.amount)), span: { from: roles.date, to: roles.date }, tab: "people" });
   }
 
-  return { f1, f2, f3, f4, f5 };
+  return { closing, f1, f2, f3, f4, f5 };
 }

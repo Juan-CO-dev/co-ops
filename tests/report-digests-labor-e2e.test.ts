@@ -28,6 +28,10 @@ vi.mock("@/lib/supabase-server", async (importOriginal) => {
   };
 });
 
+import { createClient } from "@supabase/supabase-js";
+import * as service from "@/lib/supabase-server";
+import * as toast from "@/lib/toast/client";
+import { buildIO } from "@/lib/report-digests";
 import { serverT } from "@/lib/i18n/server";
 import type { Language, TranslationKey } from "@/lib/i18n/types";
 import { buildLaborMoneyIO } from "@/lib/report-digests-labor";
@@ -801,4 +805,46 @@ describe("D-4 (P2) end to end: Shop B has no Toast connection", () => {
     expectSame(on.mail("gm_shop", "agm", A), off.mail("gm_shop", "agm", A), "agm");
     expect(on.mail("gm_shop", "agm", A).text).not.toContain(T("en", "digest.labor_money.not_connected"));
   });
+});
+
+it("DIGEST_LABOR_MONEY unset: no collector, no second Toast day read, no link, wage or pricer request", async () => {
+  const dbReads: string[] = [];
+  const terminal: typeof fetch = async (request, init) => {
+    const url = new URL(String(request));
+    dbReads.push(url.pathname);
+    const rows = url.pathname.endsWith("/locations") ? [{ id: A, toast_restaurant_guid: "shop-a" }] : [];
+    return new Response(init?.method === "HEAD" ? null : JSON.stringify(rows), {
+      headers: { "content-type": "application/json", "content-range": rows.length ? "0-0/1" : "*/0" },
+    });
+  };
+  const client = createClient("https://synthetic.invalid", "synthetic", { global: { fetch: terminal } });
+  const getService = vi.spyOn(service, "getServiceRoleClient").mockReturnValue(client);
+  const get = vi.spyOn(toast, "toastGet").mockResolvedValue([]);
+  const page = vi.spyOn(toast, "toastGetPage").mockResolvedValue({ data: [], nextPageToken: null });
+  try {
+    for (const [name, value] of Object.entries(ON4)) vi.stubEnv(name, value);
+    vi.stubEnv("DIGEST_LABOR_MONEY", undefined);
+    vi.stubEnv("TOAST_LABOR_PULL", "1");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://synthetic.invalid");
+    const prod = buildIO(new Date(D + "T22:00:00Z"));
+    expect(prod.laborMoney).toBeUndefined();
+    await prod.shopFacts({ id: A, name: "Shop A" }, D);
+    expect(get.mock.calls.map(([url]) => url.split("?")[0])).toEqual([
+      "/labor/v1/jobs", "/labor/v1/employees", "/labor/v1/timeEntries", "/labor/v1/timeEntries",
+    ]);
+    expect(get.mock.calls[2]?.[0]).toBe("/labor/v1/timeEntries?businessDate=" + D.replaceAll("-", ""));
+    expect(get.mock.calls[3]?.[0]).toContain("?modifiedStartDate=");
+    expect(page).not.toHaveBeenCalled();
+    expect(dbReads.filter((name) => /employee_links|sevenshifts_user_links|wage|fact_labor_week_source|fact_labor_cost_planned/.test(name))).toEqual([]);
+    const h = await run({ run: CLOSING, finalized: ONLY_A, switchOn: false });
+    expect(h.shop.calls.map((call) => call.args)).toEqual([2]);
+    expect(h.db.sent).toEqual([]);
+    vi.stubEnv("DIGEST_LABOR_MONEY", "1");
+    expect(buildIO(new Date(D)).laborMoney?.closing).toBeTypeOf("function");
+  } finally {
+    page.mockRestore();
+    get.mockRestore();
+    getService.mockRestore();
+    vi.unstubAllEnvs();
+  }
 });

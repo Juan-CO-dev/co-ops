@@ -84,7 +84,16 @@ export async function toastGet<T>(apiPath: string, restaurantGuid: string, signa
 }
 
 /** Config APIs paginate through a response header rather than an array envelope. */
-export async function toastGetPage<T>(apiPath: string, restaurantGuid: string, signal?: AbortSignal): Promise<{ data: T; nextPageToken: string | null }> {
+export async function toastGetPage<T>(
+  apiPath: string,
+  restaurantGuid: string,
+  signal?: AbortSignal,
+  expired?: () => boolean,
+): Promise<{ data: T; nextPageToken: string | null }> {
+  const assertActive = () => {
+    if (expired?.()) throw new ToastApiError(408, "deadline_expired");
+  };
+  assertActive();
   if (fixtureMode()) {
     const key = resolveFixtureKey(apiPath);
     if (!key) throw new ToastApiError(500, "not_configured", `No fixture for ${apiPath}`);
@@ -96,8 +105,11 @@ export async function toastGetPage<T>(apiPath: string, restaurantGuid: string, s
   }
   if (!restaurantGuid) throw new ToastApiError(400, "not_configured", "Location has no Toast restaurant GUID");
 
-  const call = async (token: string) =>
-    fetch(`${hostname()}${apiPath}`, {
+  const call = async (force: boolean) => {
+    assertActive();
+    const token = await getToastToken(force, signal);
+    assertActive();
+    return fetch(`${hostname()}${apiPath}`, {
       headers: {
         Authorization: `Bearer ${token}`,
         "Toast-Restaurant-External-ID": restaurantGuid,
@@ -105,10 +117,11 @@ export async function toastGetPage<T>(apiPath: string, restaurantGuid: string, s
       cache: "no-store",
       signal,
     });
+  };
 
-  let res = await call(await getToastToken(false, signal));
+  let res = await call(false);
   if (res.status === 401) {
-    res = await call(await getToastToken(true, signal)); // one silent re-auth, then fail typed
+    res = await call(true); // one silent re-auth, then fail typed
   }
   if (res.status === 429) {
     const retry = res.headers.get("Retry-After");

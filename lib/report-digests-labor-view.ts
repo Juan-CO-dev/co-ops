@@ -14,9 +14,9 @@
  * carries one `needs` (lib/report-digests-labor-compose.ts), so `finishSection` cuts what a recipient may not see
  * before anything is counted. No number is formatted here and none leaves here except inside a Figure.
  */
-import { exactFigure, type Figure } from "@/lib/business-figure-shared";
+import { exactFigure, minutesFigure, type Figure } from "@/lib/business-figure-shared";
 import { businessLaborView, type LaborView } from "@/lib/business-view-shared";
-import type { HourlyLaborFacts, LaborTarget, RoleBucket, RoleLaborFacts, SpanPart } from "@/lib/report-digests-labor-shared";
+import type { HourlyLaborFacts, LaborTarget, RoleBucket, RoleLaborFacts, SealedLaborValue, SpanPart } from "@/lib/report-digests-labor-shared";
 
 /** One finished span as figures: the business report's own labor view of it, its dates and its two targets. */
 export interface LaborSpanView { from: string; to: string; target: LaborTarget; loadedTarget: LaborTarget; labor: LaborView }
@@ -43,6 +43,14 @@ export interface LaborMoneyView { hourly: HourlyLaborView | null; roles: RoleLab
 
 /** Every money group ON: the gate is each line's `needs`, never the view. */
 const ALL_GROUPS = { hourlyCost: true, loaded: true } as const;
+
+export function closingLaborView(value: SealedLaborValue) {
+  const unavailable = "reports.business.figure.not_available";
+  return {
+    hours: value.closedHours === null ? null : minutesFigure(value.closedHours * 60, "ok"),
+    cost: value.cost.kind === "priced" ? exactFigure("cents", value.cost.cents, unavailable) : null,
+  };
+}
 
 function partView(p: SpanPart): SpanPartView {
   if (p.kind !== "ok") return { kind: p.kind };

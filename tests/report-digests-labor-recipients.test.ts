@@ -286,3 +286,48 @@ describe("PR 2's staffing line keeps needs: published_staffing and its place", (
     });
   }
 });
+
+it("Closing, tick retry and unified apply the same hourly-money audience per delivered shop", () => {
+  const store: LaborMoneyStore = {
+    ...laborStore(hourlyFacts(), roleFacts()),
+    closingToday: D,
+    closing: (shop, day) => ({
+      state: "verified", observedAt: `${D}T22:00:00Z`, automaticCount: 0, closedHours: 7.5,
+      openPeople: day === D ? 1 : 0, openShifts: day === D ? 1 : 0,
+      openNames: [shop === A ? "Ari" : "Lex"], cost: { kind: "priced", cents: 12000 },
+    }),
+  };
+  const retry = { ...store, closingToday: D1 };
+  for (const language of LANGS) {
+    for (const [mode, laborMoney] of [["closing", store], ["tick retry", retry]] as const) {
+      for (const role of ["gm", "moo", "owner", "cgs", "agm"]) {
+        const business = role === "gm" ? laborBusinessAccess("gm", { kind: "settings", settings: null }) : laborBusinessAccess(role, null);
+        const r = recipient(role, [A], { kind: "gm_shop", shops: [A] }, business);
+        const mail = renderShopDigest(facts(SHOP_A), env(r.viewer, r.access, language, laborMoney));
+        const allowed = role !== "agm";
+        const word = mode === "closing"
+          ? language === "en" ? "Today so far" : "Hoy hasta ahora"
+          : language === "en" ? "Closing day" : "Día del cierre";
+        for (const body of [mail.text, mail.html]) {
+          expect(body.includes(word), `${language} ${mode} ${role}`).toBe(allowed);
+          expect(body.includes("Ari."), `${language} ${mode} ${role}`).toBe(allowed);
+        }
+      }
+    }
+    for (const role of ["moo", "owner", "cgs", "agm"]) {
+      for (const shops of [[A, B], [A]]) {
+        const r = recipient(role, [A, B], { kind: "unified", shops }, laborBusinessAccess(role, null));
+        const mail = renderUnifiedDigest(unified(), env(r.viewer, r.access, language, store));
+        for (const body of [mail.text, mail.html]) {
+          expect(body.includes("Ari."), role).toBe(role !== "agm");
+          expect(body.includes("Lex."), role).toBe(role !== "agm" && shops.includes(B));
+        }
+      }
+    }
+    for (const [who, viewer, access] of refused("gm_shop")) {
+      const f = facts(SHOP_A);
+      expect(renderShopDigest(f, env(viewer, access, language, store)), who)
+        .toEqual(renderShopDigest(f, env(viewer, access, language)));
+    }
+  }
+});
