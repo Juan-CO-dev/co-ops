@@ -24,7 +24,9 @@ describe("0365 shop vendor import account binding", () => {
     // The first equally indented terminator closes the outer adapter guard.
     const guard = body.search(/^  if v_batch\.adapter = 'usfoods-invoice-csv' or v_batch\.report \? 'account_binding' then$/m);
     expect(guard).toBeGreaterThan(batchLock);
-    expect(guard).toBeLessThan(shareLock);
+    const isolationRefusal = body.indexOf("isolation_not_read_committed");
+    expect(isolationRefusal).toBeGreaterThan(guard);
+    expect(isolationRefusal).toBeLessThan(shareLock);
     const terminator = body.slice(guard).search(/^  end if;$/m);
     expect(terminator).toBeGreaterThan(0);
     const end = guard + terminator;
@@ -32,7 +34,7 @@ describe("0365 shop vendor import account binding", () => {
     expect(end).toBeLessThan(vendorLock);
     const guardedBlock = body.slice(guard, end);
     expect(guardedBlock).toMatch(
-      /set_config\('lock_timeout',\s*'5000',\s*true\);\s*lock table public\.vendor_location_accounts in share mode;\s*(?:perform )?set_config\('lock_timeout',\s*\w+,\s*true\);/,
+      /if v_lock_timeout = 0 or v_lock_timeout >= 5000 then\s*perform set_config\('lock_timeout', '5000', true\);\s*end if;\s*lock table public\.vendor_location_accounts in share mode;\s*perform set_config\('lock_timeout', v_lock_timeout::text, true\);/,
     );
   });
 

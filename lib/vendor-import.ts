@@ -224,14 +224,14 @@ export function sameBinding(a: Record<string, string | null> | undefined, b: Rec
   const ak = Object.keys(a), bk = Object.keys(b);
   return ak.length === bk.length && ak.every(k => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }
-/** Is this staged batch still the one the CURRENT account mappings would stage? Only a US Foods invoice at a shop
- *  is filtered by account; a batch of that kind with no recorded binding is treated as stale (fail closed). */
+/** Recheck shop invoice bindings and any other shop report that carries one, as the apply RPC does. */
 async function bindingStands(batch: Pick<BatchRow, "adapter" | "location_id" | "report">, vendorId: string): Promise<boolean> {
-  if (batch.location_id === null || batch.adapter !== "usfoods-invoice-csv") return true;
-  const stored = batch.report?.account_binding;
-  if (!stored) return false;
+  if (batch.location_id === null
+    || (batch.adapter !== "usfoods-invoice-csv" && !Object.hasOwn(batch.report, "account_binding"))) return true;
+  const stored = batch.report.account_binding;
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return false;
   const accounts = Object.keys(stored);
-  if (Array.isArray(stored) || accounts.length === 0) return false;
+  if (accounts.length === 0) return false;
   return sameBinding(stored, accountBinding(accounts, await loadAccountShops(vendorId)));
 }
 async function retireStagedBatch(vendorId: string, batchId: string): Promise<void> {
@@ -415,7 +415,9 @@ export async function applyVendorImport(actor: AuthContext, vendorId: string, ba
     p_batch_id: batchId, p_plan_digest: expectedDigest, p_actor: actor.user.id, p_ops: ops,
   });
   if (error) {
-    if (error.code === "55P03" || error.code === "57014") throw new VendorImportError(503, "import_unavailable");
+    if (["55P03", "57014", "40P01", "40001"].includes(error.code) || error.message === "isolation_not_read_committed") {
+      throw new VendorImportError(503, "import_unavailable");
+    }
     if (error.message.includes("stale_before_state") || error.message.includes("foreign_sku")) {
       // Retire the stale batch so the same file can be staged again (0211 keys uniqueness on STAGED only).
       await retireStagedBatch(vendorId, batchId);

@@ -8,11 +8,13 @@ A new claim takes the batch row, then a qualifying shop invoice takes `SHARE` on
 
 Settings prechecks finish in separate requests. Its INSERT takes accounts-table `ROW EXCLUSIVE` before the vendor FK key-share check. Its conditional UPDATE takes the same table lock before locking the account row. A future account writer must keep this order. A global apply holds the vendor and SKU locks without requesting the accounts table. It can delay an insert's FK check and thereby queue a shop apply for another vendor. On the build base the only operational account writer is `lib/admin/inbound-settings.ts`. Inspect deployed triggers and FK actions on sim for any additional writer before sign-off.
 
-Only acquisition of the accounts-table lock uses a local 5000 ms lock timeout. The function restores the caller's previous setting before the mapping read. The original statement timeout can expire sooner. Once obtained, SHARE lasts until transaction end, including time waiting on a SKU, vendor or lane. Concurrent qualifying applies can hold SHARE together. VACUUM, ANALYZE and CREATE INDEX CONCURRENTLY can conflict with SHARE. Schedule manual maintenance on this table outside invoice-import hours. Autovacuum can also delay acquisition, particularly anti-wraparound work.
+Acquisition of the accounts-table lock uses the caller's lock timeout if it is nonzero and under 5000 ms, or 5000 ms otherwise. The function restores the caller's previous setting before the mapping read. The original statement timeout can expire sooner. Once obtained, SHARE lasts until transaction end, including time waiting on a SKU, vendor or lane. Concurrent qualifying applies can hold SHARE together. VACUUM, ANALYZE and CREATE INDEX CONCURRENTLY can conflict with SHARE. Schedule manual maintenance on this table outside invoice-import hours. Autovacuum can also delay acquisition, particularly anti-wraparound work.
 
 ## Sim evidence required for merge
 
-The sim runner requires the optional Node `pg` client, `SIM_DATABASE_URL` for the control connection, and `SIM_SUPABASE_SERVICE_ROLE_KEY` for the API requests. CC runs `node scripts/sim/vendor-import-binding-two-sessions.mjs --baseline-0293` before installing 0365 and `node scripts/sim/vendor-import-binding-two-sessions.mjs` afterward. The expected normalized fingerprints are `7736a5c688966794232ad5f860546234` before installation and `946d78fcf571264be6d2efa876a1d0b4` afterward.
+The sim runner requires the optional Node `pg` client, `SIM_DATABASE_URL` for the control connection, and `SIM_SUPABASE_SERVICE_ROLE_KEY` for the API requests. CC runs `node scripts/sim/vendor-import-binding-two-sessions.mjs --baseline-0293` before installing 0365 and `node scripts/sim/vendor-import-binding-two-sessions.mjs` afterward. The expected normalized fingerprints are `7736a5c688966794232ad5f860546234` before installation and `8bc3877b85d673b9f7e504acac2609bf` afterward.
+
+Each fixture leaves a temporary active synthetic owner in sim until cleanup. A hard kill can leave fixture rows behind. Use the `SIM-0365-` tag and the printed fixture IDs to identify residue.
 
 Use synthetic fixtures and the real PostgREST paths. Capture the effective PostgREST `transaction_isolation`, `statement_timeout` and `lock_timeout` for `service_role` on sim. A control session's settings alone do not establish the API request's settings. CC reads the corresponding settings on prod. Include the migration predecessor and installed fingerprints, pinned code SHA, batch and operation counts, repetitions, granted modes, blocking and waiting PIDs, forced-hold duration, and maximum wait in milliseconds. Retain only synthetic identifiers. Record forced waits separately from representative timings. For each forced wait the observer records the last time it saw the waiter and the first time it saw the lock clear. Report the resulting lower and upper bounds. Unforced trials report request duration as an upper bound on lock wait. The script prints role overrides and control-session defaults separately. CC verifies the effective API settings before filling in the table.
 
@@ -22,14 +24,14 @@ Use synthetic fixtures and the real PostgREST paths. Capture the effective Postg
 | Writer first, insert and deactivation | Apply waits for the writer on the accounts relation in ShareLock, rereads after commit, and refuses the stale binding with zero price, lane or claim writes | Pending |
 | Apply first, insert and deactivation | Writer waits for apply on the accounts relation in RowExclusiveLock. One price commits and same-digest replay returns its stored result | Pending |
 | Representative multi-SKU apply and unrelated-vendor settings edit | Maximum measured wait in each direction without an artificial hold | Pending |
-| Global apply in flight, settings insert, shop apply | Measure the global vendor-lock wait transmitted through the settings insert, including the maximum observed shop-apply wait | Pending |
+| Global apply in flight, settings insert, shop apply | Hold a SKU row so global apply waits while holding the vendor row. The settings insert for that vendor waits on its FK check while holding RowExclusiveLock on accounts. Measure the shop apply's ShareLock wait on accounts until the insert clears | Pending |
 | API role settings | Effective statement and lock timeouts on sim and prod, plus READ COMMITTED isolation | Pending CC readback |
 
 For the forced cases, require an ungranted relation lock on the accounts table in the expected mode and `pg_blocking_pids` naming the other API backend. A tuple or transaction-ID wait alone fails the proof. The writer-first first insert must refuse through PostgREST. Run only one digest at a time per batch. Missing measurements or an incorrect state, wait or blocker keeps the PR off the merge queue.
 
 ## Apply and readback
 
-1. On sim, inspect the 0294 active account-number and shop indexes, triggers and FK actions. Run the readback below before migration. Require one overload, the predecessor hash pinned in 0365, a volatile security definer with the pinned search path, the restricted ACL, and visibility of every mapping. Verify the negative control on 0293 before applying 0365 to sim.
+1. On sim, inspect the 0294 active account-number and shop indexes, triggers and FK actions. Run the readback below before migration. Require one overload, the predecessor hash pinned in 0365, a volatile security definer with the pinned search path, the restricted ACL, visibility of every mapping, and the valid unique active-number index. Verify the negative control on 0293 before applying 0365 to sim.
 2. Apply the reviewed 0365 file on sim and run the post-migration matrix through PostgREST. Attach the measured evidence above. CC gates the pinned SHA and obtains Juan's approval to ship this always-active guard and apply it on prod.
 3. CC repeats the preflight readback on prod, applies 0365 in one transaction, and repeats the query. Compare the installed hash with the hash computed from the reviewed 0365 body. Check the ledger version and name and stamp the migration header with its actual prod apply date, retaining the authoring gate. The application retains its precheck across deploy order.
 
@@ -42,7 +44,20 @@ select p.oid::regprocedure as signature, count(*) over () as overloads,
        has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_exec,
        p.proowner::regrole as function_owner, a.relowner::regrole as accounts_owner,
        r.rolbypassrls, a.relforcerowsecurity,
-       ((p.proowner = a.relowner or r.rolbypassrls) and not a.relforcerowsecurity) as sees_mappings
+       (not a.relforcerowsecurity and (p.proowner = a.relowner or (
+         r.rolbypassrls
+         and has_table_privilege(p.proowner, 'public.vendor_location_accounts', 'SELECT')
+         and has_table_privilege(p.proowner, 'public.vendor_location_accounts', 'UPDATE')
+       ))) as sees_mappings,
+       exists (
+         select 1 from pg_index i join pg_class ix on ix.oid = i.indexrelid
+         where i.indrelid = a.oid
+           and ix.relname = 'vendor_location_accounts_active_number_ix'
+           and i.indisvalid and i.indisunique and i.indnkeyatts = 2
+           and pg_get_indexdef(i.indexrelid, 1, false) = 'vendor_id'
+           and pg_get_indexdef(i.indexrelid, 2, false) = 'account_number'
+           and pg_get_expr(i.indpred, i.indrelid) = 'active'
+       ) as valid_unique_active_number_index
 from pg_proc p join pg_roles r on r.oid = p.proowner
 cross join pg_class a
 where p.pronamespace = 'public'::regnamespace and p.proname = 'apply_vendor_import_shop'

@@ -1,5 +1,7 @@
 -- 0365_vendor_import_account_binding
+-- Authored 2026-11-30.
 -- NOT YET APPLIED -- Juan gates prod
+-- Plan: _plan/PLAN-vendor-binding.md under CC's rulings in _plan/RULINGS-followups-triage.md.
 -- Re-emit only 0293's shop apply. A winning invoice claim checks its frozen
 -- account map after serializing with the settings writer, before locking vendors.
 begin;
@@ -31,9 +33,25 @@ begin
     select 1 from pg_proc p join pg_roles owner_role on owner_role.oid = p.proowner
       cross join pg_class accounts
     where p.oid = v_proc and accounts.oid = 'public.vendor_location_accounts'::regclass
-      and not accounts.relforcerowsecurity and (p.proowner = accounts.relowner or owner_role.rolbypassrls)
+      and not accounts.relforcerowsecurity
+      and (p.proowner = accounts.relowner or (
+        owner_role.rolbypassrls
+        and has_table_privilege(p.proowner, 'public.vendor_location_accounts', 'SELECT')
+        and has_table_privilege(p.proowner, 'public.vendor_location_accounts', 'UPDATE')
+      ))
   ) then
     raise exception '0365: shop apply definer must see every account mapping';
+  end if;
+  if not exists (
+    select 1 from pg_index i join pg_class ix on ix.oid = i.indexrelid
+    where i.indrelid = 'public.vendor_location_accounts'::regclass
+      and ix.relname = 'vendor_location_accounts_active_number_ix'
+      and i.indisvalid and i.indisunique and i.indnkeyatts = 2
+      and pg_get_indexdef(i.indexrelid, 1, false) = 'vendor_id'
+      and pg_get_indexdef(i.indexrelid, 2, false) = 'account_number'
+      and pg_get_expr(i.indpred, i.indrelid) = 'active'
+  ) then
+    raise exception '0365: expected valid unique vendor_location_accounts_active_number_ix';
   end if;
 end $preflight$;
 
@@ -49,7 +67,7 @@ declare
   -- 0365 binding begin
   v_binding jsonb;
   v_current_binding jsonb;
-  v_lock_timeout text;
+  v_lock_timeout integer;
   -- 0365 binding end
 begin
   if p_plan_digest is null or p_plan_digest !~ '^[0-9a-f]{64}$'
@@ -82,10 +100,13 @@ begin
     if current_setting('transaction_isolation') <> 'read committed' then
       raise exception 'isolation_not_read_committed';
     end if;
-    v_lock_timeout := current_setting('lock_timeout');
-    perform set_config('lock_timeout', '5000', true);
+    -- pg_settings reports lock_timeout in milliseconds.
+    select setting::integer into v_lock_timeout from pg_settings where name = 'lock_timeout';
+    if v_lock_timeout = 0 or v_lock_timeout >= 5000 then
+      perform set_config('lock_timeout', '5000', true);
+    end if;
     lock table public.vendor_location_accounts in share mode;
-    perform set_config('lock_timeout', v_lock_timeout, true);
+    perform set_config('lock_timeout', v_lock_timeout::text, true);
 
     v_binding := v_batch.report -> 'account_binding';
     if jsonb_typeof(v_binding) is distinct from 'object' or v_binding = '{}'::jsonb then

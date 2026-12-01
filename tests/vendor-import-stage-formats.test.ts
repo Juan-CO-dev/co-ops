@@ -7,12 +7,13 @@ import { VENDOR_IMPORT_STALE_ACCOUNT_BINDING } from "@/lib/vendor-import-shared/
 
 const state = vi.hoisted(() => ({ tables: {} as Record<string, unknown[]>, staged: null as null | Record<string, unknown>,
   observations: [] as Array<Record<string, unknown>>, rpc: vi.fn(),
-  updateError: null as { message: string } | null,
+  updateError: null as { message: string } | null, accountReads: 0,
   updates: [] as Array<{ table: string; patch: Record<string, unknown>; filters: Array<(r: Record<string, unknown>) => boolean> }> }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
 vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: () => ({
   from(table: string) {
+    if (table === "vendor_location_accounts") state.accountReads++;
     const filters: Array<(r: Record<string, unknown>) => boolean> = [];
     const result = () => (state.tables[table] ?? []).filter(r => filters.every(f => f(r as Record<string, unknown>)));
     const q = {
@@ -67,6 +68,7 @@ function vendorNamed(name: string) {
 
 beforeEach(() => {
   state.staged = null; state.observations = []; state.updates = []; state.updateError = null; state.rpc.mockReset();
+  state.accountReads = 0;
   state.tables = {
     locations: [{ id: shop, active: true }, { id: other, active: true }],
     vendor_items: [], sku_pack_levels: [], measure_units: [], vendor_price_history: [], vendor_location_accounts: [],
@@ -301,18 +303,46 @@ describe("apply RPC refusals", () => {
   });
 
   it.each([
-    [shop, "apply_vendor_import_shop", "55P03"],
-    [shop, "apply_vendor_import_shop", "57014"],
-    [null, "apply_vendor_import", "55P03"],
-    [null, "apply_vendor_import", "57014"],
-  ])("keeps the batch staged for a retry (%s, %s, %s)", async (location, rpc, dbCode) => {
+    [shop, "apply_vendor_import_shop", "55P03", "lock timeout"],
+    [shop, "apply_vendor_import_shop", "57014", "statement timeout"],
+    [shop, "apply_vendor_import_shop", "40P01", "deadlock detected"],
+    [shop, "apply_vendor_import_shop", "40001", "could not serialize access"],
+    [shop, "apply_vendor_import_shop", "P0001", "isolation_not_read_committed"],
+    [null, "apply_vendor_import", "55P03", "lock timeout"],
+    [null, "apply_vendor_import", "57014", "statement timeout"],
+    [null, "apply_vendor_import", "40P01", "deadlock detected"],
+    [null, "apply_vendor_import", "40001", "could not serialize access"],
+  ])("keeps the batch staged for a retry (%s, %s, %s, %s)", async (location, rpc, dbCode, message) => {
     const view = await stagePricedInvoice(location);
-    state.rpc.mockResolvedValueOnce({ data: null, error: { code: dbCode, message: "timed out" } });
+    state.rpc.mockResolvedValueOnce({ data: null, error: { code: dbCode, message } });
 
     await expect(apply(view)).rejects.toMatchObject({ status: 503, code: "import_unavailable" });
     expect(state.rpc).toHaveBeenCalledExactlyOnceWith(rpc, expect.objectContaining({ p_batch_id: view.batch.id }));
     expect(state.updates).toEqual([]);
     expect(view.batch.status).toBe("staged");
+  });
+
+  it("refuses a scalar binding before reading the account map or applying", async () => {
+    const view = await stagePricedInvoice();
+    Object.assign(view.batch.report, { account_binding: "90000001" });
+    const accountReads = state.accountReads;
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(state.accountReads).toBe(accountReads);
+    expect(state.rpc).not.toHaveBeenCalled();
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe("superseded");
+  });
+
+  it.each([null, { "90000001": other }])("refuses a present invalid binding on another shop adapter (%j)", async binding => {
+    const view = await stagePricedInvoice();
+    view.batch.adapter = "usfoods-moxe-list";
+    Object.assign(view.batch.report, { account_binding: binding });
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(state.rpc).not.toHaveBeenCalled();
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe("superseded");
   });
 
   it("replays the committed result after the account binding changes", async () => {

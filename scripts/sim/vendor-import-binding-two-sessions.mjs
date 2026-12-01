@@ -12,7 +12,7 @@ const ACCOUNTS = 'public.vendor_location_accounts';
 const DAY = '2001-03-05';
 const fingerprints = {
   '0293': '7736a5c688966794232ad5f860546234',
-  '0365': '946d78fcf571264be6d2efa876a1d0b4',
+  '0365': '8bc3877b85d673b9f7e504acac2609bf',
 };
 
 class ProofFailure extends Error {}

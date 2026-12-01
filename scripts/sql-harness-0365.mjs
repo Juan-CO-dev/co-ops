@@ -10,6 +10,8 @@ import { createVendorImportFixture } from './sql-harness-0293.mjs';
 const readMigration = (name) => readFileSync(`supabase/migrations/${name}`, 'utf8').replaceAll('\r\n', '\n');
 const inbound = readMigration('0294_inbound_router.sql');
 const migration = readMigration('0365_vendor_import_account_binding.sql');
+const preflight = migration.match(/do \$preflight\$[\s\S]*?end \$preflight\$;/)?.[0];
+assert.ok(preflight);
 const staleBinding = 'stale_before_state:account_binding';
 const signature = 'public.apply_vendor_import_shop(uuid,text,uuid,jsonb)';
 const globalSignature = 'public.apply_vendor_import(uuid,text,uuid,jsonb)';
@@ -68,6 +70,17 @@ function insertAccount(number, location, vendorId = vendor) {
     values($1,$2,$3)`, [vendorId, location, number]);
 }
 
+async function assertPreflightRefuses(ddl, error, label) {
+  await db.exec('begin');
+  try {
+    await db.exec(ddl);
+    await assert.rejects(() => db.exec(preflight), { code: 'P0001', message: error }, label);
+  } finally {
+    await db.exec('rollback');
+  }
+  console.log('ok   preflight refuses ' + label);
+}
+
 try {
   const accountDdl = inbound.match(/create table public\.vendor_location_accounts \([\s\S]*?on public\.vendor_location_accounts\(vendor_id,location_id\) where active;/);
   assert.ok(accountDdl);
@@ -99,22 +112,35 @@ try {
     await db.exec('rollback');
   }
 
-  // An extra predecessor comment changes the source fingerprint without
-  // changing the contract. Rejection must leave this definition intact.
+  // An extra predecessor comment changes the source fingerprint without changing the contract.
   const changed = predecessor.definition.replace('declare', '/* drift fixture */\ndeclare');
   assert.notEqual(changed, predecessor.definition);
-  await db.exec(changed);
-  const drift = await catalog();
-  await assert.rejects(() => db.exec(migration), /0293 shop apply body, attributes or EXECUTE grants drifted/);
-  await db.exec('rollback');
-  assert.deepEqual(await catalog(), drift);
-  await db.exec(predecessor.definition);
+  const driftError = '0365: 0293 shop apply body, attributes or EXECUTE grants drifted';
+  await assertPreflightRefuses(changed, driftError, 'predecessor body drift');
+  await assertPreflightRefuses('grant execute on function ' + signature + ' to authenticated',
+    driftError, 'authenticated EXECUTE');
+  await assertPreflightRefuses('alter function ' + signature + ' security invoker', driftError, 'SECURITY INVOKER');
+  await assertPreflightRefuses('alter function ' + signature + ' stable', driftError, 'STABLE');
+  await assertPreflightRefuses("create function public.apply_vendor_import_shop(uuid) returns int language sql as 'select 1'",
+    '0365: expected exactly the 0293 shop apply signature', 'second overload');
 
-  await db.exec('alter table public.vendor_location_accounts force row level security');
-  await assert.rejects(() => db.exec(migration), /shop apply definer must see every account mapping/);
-  await db.exec('rollback');
+  const visibilityError = '0365: shop apply definer must see every account mapping';
+  await assertPreflightRefuses('alter table public.vendor_location_accounts force row level security',
+    visibilityError, 'forced account RLS');
+  for (const privilege of ['select', 'update']) {
+    await assertPreflightRefuses(
+      'create role binding_definer_fixture bypassrls; alter function ' + signature + ' owner to binding_definer_fixture; ' +
+      'grant ' + privilege + ' on public.vendor_location_accounts to binding_definer_fixture',
+      visibilityError, 'BYPASSRLS definer with only ' + privilege.toUpperCase());
+  }
+
+  const indexError = '0365: expected valid unique vendor_location_accounts_active_number_ix';
+  const dropIndex = 'drop index public.vendor_location_accounts_active_number_ix';
+  await assertPreflightRefuses(dropIndex, indexError, 'missing active-number index');
+  await assertPreflightRefuses(dropIndex + '; create index vendor_location_accounts_active_number_ix ' +
+    'on public.vendor_location_accounts(vendor_id, account_number) where active',
+  indexError, 'non-unique active-number index');
   assert.deepEqual(await catalog(), predecessor);
-  await db.exec('alter table public.vendor_location_accounts no force row level security');
   await db.exec(migration);
 
   const installed = await catalog();
@@ -137,7 +163,7 @@ try {
       select 1 from pg_proc p, lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
       where p.oid=$1::regprocedure and a.grantee=0 and a.privilege_type='EXECUTE'
     ) as allowed`, [signature])).allowed, false);
-  console.log('ok   preflight rejects body and RLS drift; installed body, metadata and global writer retain 0293 fidelity');
+  console.log('ok   installed body, metadata and global writer retain 0293 fidelity');
 
   await db.query('insert into vendors(id) values($1)', [otherVendor]);
   await db.exec('set role service_role');
