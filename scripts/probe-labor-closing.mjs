@@ -63,8 +63,8 @@ export async function probeClosingLabor(input, checks = {}) {
         weeks.get(weekStart), observe(shop, day, "toastDay", () => readDay(shop, day), dayMs),
       ]);
       const diagnostic = {
-        shop: shop.code, day, populationUnverified: 0, daysPriced: 0,
-        withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 0, roleSpecificOnly: 0 },
+        shop: shop.code, day, populationUnverified: 0, daysPriced: 0, roleSpecificOnly: 0,
+        withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 0 },
       };
       diagnostics.push(diagnostic);
       if (evidence === null) {
@@ -84,10 +84,10 @@ export async function probeClosingLabor(input, checks = {}) {
         ? await observe(shop, day, "price", () => price(shop, day, weekSource, evidence.employeeMinutes))
         : null;
       diagnostic.daysPriced = Number(cost?.kind === "priced");
+      diagnostic.roleSpecificOnly = wages.roleSpecificOnly ?? 0;
       diagnostic.withheldByReason = {
         links: wages.links, wages: wages.wages, conflicts: wages.conflicts,
         unverified: Number(wages.unverified || (evidence.closedShiftCount > 0 && !l3) || (cost?.kind === "withheld" && cost.unverified)),
-        roleSpecificOnly: wages.roleSpecificOnly ?? 0,
       };
       rows.push({
         shop: shop.code, day,
@@ -102,7 +102,10 @@ export async function probeClosingLabor(input, checks = {}) {
     for (const shop of shops) {
       const guids = [...openEmployees.get(shop.id)];
       const roster = await observe(shop, dates.at(-1), "toastRoster", () => readRoster(shop, guids));
-      rosters.push({ shop: shop.code, rosterSize: roster?.size ?? null, namesReadable: roster !== null && roster.names !== null });
+      rosters.push({
+        shop: shop.code, rosterSize: roster?.size ?? null, namesRequested: guids.length,
+        namesReadable: guids.length === 0 ? null : roster !== null && roster.names !== null,
+      });
     }
   }
   return { rows, diagnostics, rosters, latency: { weekSource: latency(weekMs), toastDay: latency(dayMs) } };

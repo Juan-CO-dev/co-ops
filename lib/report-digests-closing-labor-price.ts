@@ -172,13 +172,13 @@ export function proveClosingLaborWages({ locationId, businessDate, minuteRows, w
 
     const versions = weekSource.wages.filter((row) => row.user_id === userLink.sevenshifts_user_id);
     const roles = new Set(versions.flatMap((row) => row.role_id === null ? [] : [row.role_id]));
-    const first = pickWage(versions.filter((row) => row.role_id === null), "0", businessDate);
+    const first = pickWage(versions, "0", businessDate);
     const others = [...roles].map((role) => pickWage(versions, role, businessDate));
     const picks = [first, ...others];
     const rates = new Set(picks.flatMap(({ rate, payClass }) => rate && payClass === "hourly" ? [rate.wage_cents] : []));
     if (rates.size > 1) proof.peopleWithTwoHourlyRates++;
 
-    if (!first.rate && others.some(({ rate }) => rate && rate.role_id !== null)) proof.roleSpecificOnly++;
+    if (versions.length > 0 && versions.every((version) => version.role_id !== null)) proof.roleSpecificOnly++;
     if (!first.rate || (first.basis !== "known" && first.basis !== "undated") ||
         others.some(({ rate, basis }) => !rate || (basis !== "known" && basis !== "undated"))) {
       proof.wages++;

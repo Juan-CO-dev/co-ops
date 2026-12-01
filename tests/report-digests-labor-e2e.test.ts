@@ -845,6 +845,7 @@ it("DIGEST_LABOR_MONEY unset: no collector, no second Toast day read, no link, w
     vi.stubEnv("DIGEST_LABOR_MONEY", "1");
     expect(buildIO(new Date(D)).laborMoney?.closing).toBeTypeOf("function");
   } finally {
+    closingClient.mockRestore();
     page.mockRestore();
     get.mockRestore();
     getService.mockRestore();

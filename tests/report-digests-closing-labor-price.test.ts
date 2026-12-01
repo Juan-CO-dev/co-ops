@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
 import { LABOR_BUILDER_VERSION } from "@/lib/facts/labor-config-shared";
+import { buildLaborWeek } from "@/lib/facts/labor-week-shared";
 import {
   priceClosingLaborFromSource,
   proveClosingLaborWages,
@@ -83,11 +84,43 @@ describe("closing labor wage evidence and straight-time cost", () => {
     expect(proveClosingLaborWages({ ...input, weekSource, locationId: B })).toMatchObject({ unverified: true, rows: [] });
   });
 
-  it("Counts a role-specific-only wage as withheld when a default wage is missing", async () => {
-    const result = await readAndPrice({ ...snapshot(), wages: [wage(100, 1800, { role_id: 2 }), wage(101, 2100)] });
-    expect(result.cost).toMatchObject({ kind: "withheld", wages: 1, unverified: false });
-    expect(proveClosingLaborWages({ ...input, weekSource: result.weekSource }).roleSpecificOnly).toBe(1);
-    expect(result.calls.map(({ name }) => name)).toEqual(["fact_labor_week_source"]);
+  it("The closing pricer and fact builder pick the same rate for a person with only a role-specific wage", async () => {
+    const week = { ...snapshot(), wages: [wage(100, 1800, { role_id: 2 })] };
+    const { sb, calls } = rpcClient((name) => name === "fact_labor_week_source" ? week : [{
+      location_id: A, week_start: W, days_planned: 1, hourly_minutes: 120,
+      estimated_rate_minutes: 0, hourly_straight_cents: 3600,
+    }]);
+    const weekSource = await readClosingLaborWeekSource(sb, stage, W);
+    const { quarters } = buildLaborWeek({
+      weekStart: W, builtThrough: DAY, floorDay: W,
+      days: [{ location_id: A, business_date: DAY, linked: true, evidence_run_id: null, settled: true }],
+      locationLinks: [],
+      userLinks: week.user_links.map((link) => ({ ...link, sevenshifts_user_id: String(link.sevenshifts_user_id) })),
+      toastLinks: week.toast_links,
+      punches: [],
+      toastEntries: [{
+        location_id: A, time_entry_guid: "test-shift", employee_guid: "test-employee-a", user_id: null,
+        in_at: `${DAY}T14:00:00Z`, out_at: `${DAY}T16:00:00Z`, deleted: false,
+      }],
+      wages: [...weekSource!.wages], laborSettings: [], payrollShops: [],
+    });
+    const factRates = [...new Set(quarters.map((row) => row.rate_cents))];
+    expect(factRates).toEqual([1800]);
+
+    const roleOnlyInput = { ...input, weekSource, minuteRows: new Map([["test-employee-a", 120]]) };
+    expect(await priceClosingLaborFromSource(sb, stage, roleOnlyInput)).toEqual({ kind: "priced", cents: 3600 });
+    expect(calls[1]).toMatchObject({
+      name: "fact_labor_cost_planned", args: { p_plan: { rows: [{ rate_cents: factRates[0] }] } },
+    });
+    expect(proveClosingLaborWages(roleOnlyInput).roleSpecificOnly).toBe(1);
+  });
+
+  it("The role-specific-only count excludes a future default wage and a person with no wage versions", async () => {
+    const { weekSource } = await readAndPrice({
+      ...snapshot(), wages: [wage(100, 1800, { role_id: 2 }),
+        wage(100, 1800, { wage_id: 999, seq: 999, effective_date: "2026-10-06" })],
+    });
+    expect(proveClosingLaborWages({ ...input, weekSource }).roleSpecificOnly).toBe(0);
   });
 
   it("One zero-cent wage among priced people withholds dollars.", async () => {

@@ -44,7 +44,8 @@ it("counts incomplete days and withholding reasons while pricing only proved day
     corroborationFailures: 0, employeeMinutes: new Map([["private guid", 60]]), openEmployeeGuids: ["private open"],
   };
   const clear = { unverified: false, links: 0, wages: 0, conflicts: 0, peopleWithTwoHourlyRates: 0, roleSpecificOnly: 0 };
-  const prove = vi.fn().mockReturnValue(clear).mockReturnValueOnce({ ...clear, links: 1, wages: 1, conflicts: 1, roleSpecificOnly: 1 });
+  const prove = vi.fn().mockReturnValue({ ...clear, roleSpecificOnly: 1 })
+    .mockReturnValueOnce({ ...clear, links: 1, wages: 1, conflicts: 1 });
   const price = vi.fn()
     .mockResolvedValueOnce({ kind: "priced", cents: 1_800 })
     .mockResolvedValueOnce({ kind: "withheld", links: 0, wages: 0, conflicts: 0, unverified: true });
@@ -56,19 +57,30 @@ it("counts incomplete days and withholding reasons while pricing only proved day
   }, { price, readRoster });
   const [day, nextDay] = input.dates;
   expect(result.diagnostics).toEqual([
-    { shop: "A", day, populationUnverified: 1, daysPriced: 0, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1, roleSpecificOnly: 0 } },
-    { shop: "B", day, populationUnverified: 0, daysPriced: 0, withheldByReason: { links: 1, wages: 1, conflicts: 1, unverified: 0, roleSpecificOnly: 1 } },
-    { shop: "A", day: nextDay, populationUnverified: 0, daysPriced: 1, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 0, roleSpecificOnly: 0 } },
-    { shop: "B", day: nextDay, populationUnverified: 0, daysPriced: 0, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1, roleSpecificOnly: 0 } },
+    { shop: "A", day, populationUnverified: 1, daysPriced: 0, roleSpecificOnly: 0, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1 } },
+    { shop: "B", day, populationUnverified: 0, daysPriced: 0, roleSpecificOnly: 0, withheldByReason: { links: 1, wages: 1, conflicts: 1, unverified: 0 } },
+    { shop: "A", day: nextDay, populationUnverified: 0, daysPriced: 1, roleSpecificOnly: 1, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 0 } },
+    { shop: "B", day: nextDay, populationUnverified: 0, daysPriced: 0, roleSpecificOnly: 1, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1 } },
   ]);
   expect(price.mock.calls.map(([shop, day, , minutes]) => [shop.code, day, minutes])).toEqual(
     input.shops.map((shop) => [shop.code, nextDay, paidDay.employeeMinutes]),
   );
   expect(readRoster.mock.calls).toEqual(input.shops.map((shop) => [shop, ["private open"]]));
   expect(result.rosters).toEqual([
-    { shop: "A", rosterSize: 251, namesReadable: true }, { shop: "B", rosterSize: 204, namesReadable: false },
+    { shop: "A", rosterSize: 251, namesRequested: 1, namesReadable: true },
+    { shop: "B", rosterSize: 204, namesRequested: 1, namesReadable: false },
   ]);
   expect(JSON.stringify(result)).not.toMatch(/private|1800/);
+});
+
+it("reports names readability as unknown when no open-shift names were requested", async () => {
+  const input = fixture();
+  const result = await probeClosingLabor({
+    ...input, readDay: async () => ({ ...await input.readDay(), openEmployeeGuids: [] }),
+  }, { readRoster: async () => ({ size: 251, names: [] }) });
+  expect(result.rosters).toEqual(input.shops.map(({ code }) => ({
+    shop: code, rosterSize: 251, namesRequested: 0, namesReadable: null,
+  })));
 });
 
 it("reports a transport failure with shop, date and stage and keeps the raw error private", async () => {
