@@ -66,6 +66,6 @@ where p.pronamespace = 'public'::regnamespace and p.proname = 'apply_vendor_impo
 
 ## Failure and rollback
 
-A failed preflight aborts the transaction. Read back the predecessor fingerprint and investigate the discrepancy. A lock or statement timeout during apply rolls back the transaction and leaves the batch staged for retry. A binding refusal rolls back pricing writes and the claim. The app retires the staged batch and requires re-staging after a successful retirement.
+A failed preflight aborts the transaction. Read back the predecessor fingerprint and investigate the discrepancy. A lock or statement timeout, a deadlock (40P01), a serialization failure (40001) or the `isolation_not_read_committed` refusal during apply rolls back the transaction and leaves the batch staged for retry (503 `import_unavailable`). A binding refusal rolls back pricing writes and the claim. The app retires the staged batch and requires re-staging after a successful retirement.
 
 If the installed guard must be withdrawn, CC obtains Juan's approval for a reviewed forward migration. Check the installed 0365 fingerprint first, restore the exact 0293 shop function and grants, then verify the predecessor fingerprint and ACL. The app precheck remains active, and future applies would again have the precheck-to-write race. Existing history and committed claim results need no correction as part of that rollback.
