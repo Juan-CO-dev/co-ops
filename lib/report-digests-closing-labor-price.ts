@@ -4,15 +4,15 @@ import { LABOR_BUILDER_VERSION, type WageFallback } from "@/lib/facts/labor-conf
 import { pickWage, toWageVersion, type WageVersion } from "@/lib/facts/labor-wages-shared";
 import type { ClosingLaborCost } from "@/lib/report-digests-labor-shared";
 
-type Stage = { expired(): boolean; signal: AbortSignal };
+type Stage = { expired(): boolean; signal: AbortSignal; onTransportFailure?(): void };
 type ToastLink = { location_id: string; employee_guid: string; user_id: string };
 type UserLink = { linked_at_location_id: string; user_id: string; sevenshifts_user_id: string };
 
 /** Internal wage evidence held only for a preload run. */
 export interface ClosingLaborWeekSource {
   weekStart: string;
-  toastLinks: readonly ToastLink[];
-  userLinks: readonly UserLink[];
+  toastLinks: readonly unknown[];
+  userLinks: readonly unknown[];
   wages: readonly WageVersion[];
 }
 
@@ -37,8 +37,12 @@ const isRecord = (raw: unknown): raw is Record<string, unknown> =>
   typeof raw === "object" && raw !== null && !Array.isArray(raw);
 const isUuid = (raw: unknown): raw is string =>
   typeof raw === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(raw);
-const isEmployeeId = (raw: unknown): raw is string =>
-  typeof raw === "string" && /^\S{1,64}$/.test(raw);
+function isEmployeeId(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  // Match PostgreSQL char_length(btrim(employee_guid)): code points, trimming ASCII spaces.
+  const length = [...raw.replace(/^ +| +$/g, "")].length;
+  return length >= 1 && length <= 64;
+}
 
 function decimalId(raw: unknown): string | null {
   if (typeof raw === "string" && /^(?:0|[1-9]\d*)$/.test(raw)) return raw;
@@ -63,20 +67,6 @@ function projectWeek(raw: unknown, weekStart: string): ClosingLaborWeekSource | 
   if (!isRecord(raw) || raw.week_start !== weekStart ||
       !Array.isArray(raw.toast_links) || !Array.isArray(raw.user_links) || !Array.isArray(raw.wages)) return null;
 
-  const toastLinks: ToastLink[] = [];
-  for (const link of raw.toast_links) {
-    if (!isRecord(link) || !isUuid(link.location_id) || !isEmployeeId(link.employee_guid) || !isUuid(link.user_id)) return null;
-    toastLinks.push({ location_id: link.location_id, employee_guid: link.employee_guid, user_id: link.user_id });
-  }
-
-  const userLinks: UserLink[] = [];
-  for (const link of raw.user_links) {
-    if (!isRecord(link) || !isUuid(link.linked_at_location_id) || !isUuid(link.user_id)) return null;
-    const account = decimalId(link.sevenshifts_user_id);
-    if (account === null) return null;
-    userLinks.push({ linked_at_location_id: link.linked_at_location_id, user_id: link.user_id, sevenshifts_user_id: account });
-  }
-
   const wages: WageVersion[] = [];
   const wageKeys = new Set<string>();
   const wageSequences = new Set<number>();
@@ -96,11 +86,32 @@ function projectWeek(raw: unknown, weekStart: string): ClosingLaborWeekSource | 
     wageSequences.add(seq);
     wages.push(toWageVersion(row));
   }
-  return { weekStart, toastLinks, userLinks, wages };
+  return { weekStart, toastLinks: raw.toast_links, userLinks: raw.user_links, wages };
+}
+
+function projectShopLinks(source: ClosingLaborWeekSource, locationId: string) {
+  const toastLinks: ToastLink[] = [];
+  for (const link of source.toastLinks) {
+    if (!isRecord(link) || link.location_id !== locationId) continue;
+    if (!isEmployeeId(link.employee_guid) || !isUuid(link.user_id)) return null;
+    toastLinks.push({ location_id: locationId, employee_guid: link.employee_guid, user_id: link.user_id });
+  }
+  const userLinks: UserLink[] = [];
+  for (const link of source.userLinks) {
+    if (!isRecord(link) || link.linked_at_location_id !== locationId) continue;
+    const account = decimalId(link.sevenshifts_user_id);
+    if (!isUuid(link.user_id) || account === null) return null;
+    userLinks.push({ linked_at_location_id: locationId, user_id: link.user_id, sevenshifts_user_id: account });
+  }
+  return { toastLinks, userLinks };
 }
 
 function expired(stage: Stage): boolean {
   return stage.signal.aborted || stage.expired();
+}
+
+function rpcTransportFailed(stage: Stage, status: number): boolean {
+  return expired(stage) || status === 0 || status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
 }
 
 /** One scalar JSON snapshot supplies every shop's links and wage versions for the week. */
@@ -109,14 +120,19 @@ export async function readClosingLaborWeekSource(
 ): Promise<ClosingLaborWeekSource | null> {
   if (expired(stage) || !isDay(weekStart) || payrollWeekStart(weekStart) !== weekStart) return null;
   try {
-    const { data, error } = await sb.rpc("fact_labor_week_source", {
+    const { data, error, status } = await sb.rpc("fact_labor_week_source", {
       p_week_start: weekStart,
       p_builder_version: LABOR_BUILDER_VERSION,
     }).retry(false).abortSignal(stage.signal);
-    if (error || expired(stage)) return null;
+    if (rpcTransportFailed(stage, status)) {
+      stage.onTransportFailure?.();
+      return null;
+    }
+    if (error) return null;
     const source = projectWeek(data, weekStart);
     return expired(stage) ? null : source;
   } catch {
+    stage.onTransportFailure?.();
     return null;
   }
 }
@@ -125,15 +141,19 @@ export async function readClosingLaborWeekSource(
 export function proveClosingLaborWages({ locationId, businessDate, minuteRows, weekSource }: WageProofInput) {
   const proof = {
     rows: [] as HourlyRow[], links: 0, wages: 0, conflicts: 0, unverified: false,
-    peopleWithTwoHourlyRates: 0, hourlyContributors: 0,
+    peopleWithTwoHourlyRates: 0, hourlyContributors: 0, roleSpecificOnly: 0,
   };
   if (!weekSource || !isDay(businessDate) || payrollWeekStart(businessDate) !== weekSource.weekStart) {
     proof.unverified = true;
     return proof;
   }
 
-  const toastLinks = weekSource.toastLinks.filter((link) => link.location_id === locationId);
-  const userLinks = weekSource.userLinks.filter((link) => link.linked_at_location_id === locationId);
+  const shopLinks = projectShopLinks(weekSource, locationId);
+  if (shopLinks === null) {
+    proof.unverified = true;
+    return proof;
+  }
+  const { toastLinks, userLinks } = shopLinks;
   for (const [employee, minutes] of minuteRows) {
     if (!Number.isSafeInteger(minutes) || minutes < 0 || minutes > 1440) {
       proof.unverified = true;
@@ -151,13 +171,15 @@ export function proveClosingLaborWages({ locationId, businessDate, minuteRows, w
     }
 
     const versions = weekSource.wages.filter((row) => row.user_id === userLink.sevenshifts_user_id);
-    const roles = new Set(["0", ...versions.map((row) => row.role_id ?? "0")]);
-    const picks = [...roles].map((role) => pickWage(versions, role, businessDate));
+    const roles = new Set(versions.flatMap((row) => row.role_id === null ? [] : [row.role_id]));
+    const first = pickWage(versions.filter((row) => row.role_id === null), "0", businessDate);
+    const others = [...roles].map((role) => pickWage(versions, role, businessDate));
+    const picks = [first, ...others];
     const rates = new Set(picks.flatMap(({ rate, payClass }) => rate && payClass === "hourly" ? [rate.wage_cents] : []));
     if (rates.size > 1) proof.peopleWithTwoHourlyRates++;
 
-    const [first, ...others] = picks;
-    if (!first?.rate || (first.basis !== "known" && first.basis !== "undated") ||
+    if (!first.rate && others.some(({ rate }) => rate && rate.role_id !== null)) proof.roleSpecificOnly++;
+    if (!first.rate || (first.basis !== "known" && first.basis !== "undated") ||
         others.some(({ rate, basis }) => !rate || (basis !== "known" && basis !== "undated"))) {
       proof.wages++;
       continue;
@@ -201,14 +223,18 @@ export async function priceClosingLaborFromSource(
   if (rows.length === 0) return unavailable();
 
   try {
-    const { data, error } = await sb.rpc("fact_labor_cost_planned", {
+    const { data, error, status } = await sb.rpc("fact_labor_cost_planned", {
       p_location_id: locationId,
       p_from: businessDate,
       p_to: businessDate,
       p_wage_fallback: wageFallback,
       p_plan: { mask: [businessDate], rows, only: [businessDate] },
     }).retry(false).abortSignal(stage.signal);
-    if (error || expired(stage) || !Array.isArray(data) || data.length !== 1) return unavailable();
+    if (rpcTransportFailed(stage, status)) {
+      stage.onTransportFailure?.();
+      return unavailable();
+    }
+    if (error || !Array.isArray(data) || data.length !== 1) return unavailable();
     const row: unknown = data[0];
     const minutes = rows.reduce((total, row) => total + row.minutes, 0);
     if (!isRecord(row) || row.location_id !== locationId || row.week_start !== weekSource.weekStart ||
@@ -216,6 +242,7 @@ export async function priceClosingLaborFromSource(
     const cents = count(row.hourly_straight_cents);
     return cents !== null && cents > 0 ? { kind: "priced", cents } : unavailable();
   } catch {
+    stage.onTransportFailure?.();
     return unavailable();
   }
 }

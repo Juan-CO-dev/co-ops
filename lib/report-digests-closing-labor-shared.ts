@@ -1,6 +1,6 @@
 import { employeeFirstNames } from "./toast/labor-shared";
 
-const ROW_CAP = 200;
+const DAY_ENTRY_CAP = 200;
 const MINUTE_MS = 60_000;
 const DAY_MINUTES = 1_440;
 
@@ -71,7 +71,7 @@ function projectBreaks(value: unknown): unknown {
 
 /** An incomplete response cannot establish a subtotal or an open-shift roster. */
 export function projectClosingLaborEntries(raw: unknown, day: string): readonly ClosingLaborEntry[] | null {
-  if (!Array.isArray(raw) || raw.length > ROW_CAP) return null;
+  if (!Array.isArray(raw) || raw.length > DAY_ENTRY_CAP) return null;
   const businessDate = day.replaceAll("-", "");
   if (!/^\d{8}$/.test(businessDate)) return null;
   const entries: ClosingLaborEntry[] = [];
@@ -212,17 +212,18 @@ export function verifyClosingLaborHours(entries: readonly ClosingLaborEntry[], o
   };
 }
 
-export function projectClosingLaborNames(raw: unknown, employeeGuids: readonly string[]): readonly string[] | null {
-  if (!Array.isArray(raw) || raw.length > ROW_CAP) return null;
-  const seen = new Set<string>();
+export function projectClosingLaborNames(raw: readonly unknown[], employeeGuids: readonly string[]): readonly string[] | null {
+  const needed = new Set(employeeGuids);
+  const candidates = new Map<string, Record<string, unknown>>();
   for (const value of raw) {
-    const id = record(value)?.guid;
-    if (!guid(id) || seen.has(id)) return null;
-    seen.add(id);
+    const row = record(value);
+    if (row === null || row.deleted === true || typeof row.guid !== "string" || !needed.has(row.guid)) continue;
+    if (!guid(row.guid) || candidates.has(row.guid)) return null;
+    candidates.set(row.guid, row);
   }
-  const byGuid = employeeFirstNames(raw);
+  const byGuid = employeeFirstNames([...candidates.values()]);
   const names: string[] = [];
-  for (const id of new Set(employeeGuids)) {
+  for (const id of needed) {
     const name = byGuid.get(id);
     if (name === undefined) return null;
     names.push(name);

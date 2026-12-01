@@ -164,6 +164,63 @@ describe("Closing labor Toast evidence", () => {
     expect(prove([entry()])).toMatchObject({ paidMinutes: 60, openShiftCount: 0 });
   });
 
+  it("Names the requested employees on a roster over 200 rows, ignoring deleted and unrelated rows", async () => {
+    const roster = Array.from({ length: 201 }, (_, n) => ({ guid: `fake-roster-${n}` }));
+    const fetch = vi.fn().mockResolvedValueOnce(auth()).mockResolvedValueOnce(Response.json([
+      ...roster, roster[0], { guid: "" }, { guid: employee, deleted: true }, { deleted: true },
+      { guid: employee, firstName: "Ari Example" },
+    ]));
+    vi.stubGlobal("fetch", fetch);
+    expect(await resolveClosingLaborNames(shop, [employee], active, signal)).toEqual(["Ari"]);
+  });
+
+  it("Follows employee roster tokens with the same deadline and checks for duplicates across pages", async () => {
+    const less = { guid: employee, firstName: "Ari Example" };
+    const more = { guid: otherEmployee, firstName: "Lex Example" };
+    const firstPage = () => Response.json([less], { headers: { "Toast-Next-Page-Token": "fake+/=" } });
+    const names = () => resolveClosingLaborNames(shop, [otherEmployee, employee], active, signal);
+    const fetch = vi.fn().mockResolvedValueOnce(auth())
+      .mockResolvedValueOnce(firstPage()).mockResolvedValueOnce(Response.json([more]))
+      .mockResolvedValueOnce(firstPage()).mockResolvedValueOnce(Response.json([less, more]));
+    vi.stubGlobal("fetch", fetch);
+    expect(await names()).toEqual(["Lex", "Ari"]);
+    expect(fetch.mock.calls[2]).toEqual([
+      "https://toast.test/labor/v1/employees?pageToken=fake%2B%2F%3D", expect.objectContaining({ signal }),
+    ]);
+    expect(await names()).toBeNull();
+  });
+
+  it.each(["pages", "records", "deadline"] as const)("Withholds names at the roster %s bound", async (bound) => {
+    let pages = 0;
+    const staged = { expired: () => bound === "deadline" && pages > 0 };
+    const fetch = vi.fn().mockResolvedValueOnce(auth()).mockImplementation(async () => {
+      pages++;
+      const person = { guid: employee, firstName: "Ari Example" };
+      const rows = bound === "records"
+        ? Array.from({ length: pages === 1 ? 2_500 : 2_501 }, (_, i) => pages === 1 && i === 0 ? person : { guid: `fake-${pages}-${i}` })
+        : [person];
+      if (bound === "records" && pages === 2) return Response.json(rows);
+      return Response.json(rows, { headers: { "Toast-Next-Page-Token": `fake-next-${pages}` } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    expect(await resolveClosingLaborNames(shop, [employee], staged, signal)).toBeNull();
+    expect(pages).toBe({ pages: 25, records: 2, deadline: 1 }[bound]);
+  });
+
+  it("Accepts exactly 5,000 records and a terminal 25th page", async () => {
+    let pages = 0;
+    const firstPage = Array.from({ length: 5_000 }, (_, n) =>
+      n === 0 ? { guid: employee, firstName: "Ari Example" } : { guid: `fake-roster-${n}` });
+    const fetch = vi.fn().mockResolvedValueOnce(auth()).mockImplementation(async () => {
+      pages++;
+      const rows = pages === 1 ? firstPage : [];
+      return Response.json(rows, pages === 25 ? undefined : { headers: { "Toast-Next-Page-Token": `fake-next-${pages}` } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    expect(await resolveClosingLaborNames(shop, [employee], active, signal)).toEqual(["Ari"]);
+    expect(pages).toBe(25);
+  });
+
   it("One minute of discrepancy passes and more than one minute withholds.", () => {
     const unpaid = {
       inDate: "2026-11-01T10:15:00-05:00",
@@ -281,5 +338,20 @@ describe("Closing labor Toast evidence", () => {
     vi.stubGlobal("fetch", fetch);
     expect(await inspectClosingLaborDate(shop, "2026-10-07", active, signal)).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("Distinguishes a refused day population from a transport failure, without paging time entries", async () => {
+    const { readClosingLaborDate } = await import("../lib/report-digests-closing-labor-source");
+    const fetch = vi.fn().mockResolvedValueOnce(auth())
+      .mockResolvedValueOnce(Response.json([entry()], { headers: { "Toast-Next-Page-Token": "fake-next" } }))
+      .mockResolvedValueOnce(Response.json([entry({ businessDate: "20261102" })]))
+      .mockRejectedValueOnce(Error("synthetic transport failure"));
+    vi.stubGlobal("fetch", fetch);
+    const read = () => readClosingLaborDate(shop, day, active, signal);
+    expect(await read()).toEqual({ status: "population" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await read()).toEqual({ status: "population" });
+    expect(await read()).toEqual({ status: "transport" });
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 });

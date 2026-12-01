@@ -92,16 +92,16 @@ function closingDayLine(ctx: LaborMoneyCtx, value: SealedLaborValue | null, day:
   const observedDay = etClock(new Date(value.observedAt)).day;
   const clock = formatTime(value.observedAt, ctx.language);
   const time = observedDay === day ? clock : `${date(observedDay)} · ${clock}`;
-  if (!today && value.state !== "auto" && value.openShifts > 0) {
+  if (value.state === "auto") words.push(closingCount(t, "auto", value.automaticCount));
+  if (!today && value.openShifts > 0) {
     words.push(closingCount(t, "previous_open", value.openPeople, { time }), closingCount(t, "check_open", value.openShifts), t("wait"));
-    return line();
+    return line(value.state === "auto");
   }
 
   let unknown = false;
   const fmt = figureFormatFor(ctx.language);
   const view = closingLaborView(value);
   if (value.state === "auto") {
-    words.push(closingCount(t, "auto", value.automaticCount));
     unknown = true;
   } else if (value.state === "no_closed") {
     words.push(t("no_closed"));

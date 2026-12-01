@@ -10,38 +10,72 @@ export interface ClosingLaborStage {
   expired(): boolean;
 }
 
-async function readTerminalPage(
-  path: string, restaurantGuid: string, stage: ClosingLaborStage, signal: AbortSignal,
-): Promise<unknown> {
+type ReadResult<T> = { status: "ok"; value: T } | { status: "population" | "transport" };
+type GetPage = (path: string) => Promise<{ data: unknown; nextPageToken: string | null }>;
+type ClosingRoster = { size: number; names: readonly string[] | null };
+const ROSTER_PAGE_CAP = 25;
+const ROSTER_RECORD_CAP = 5_000;
+
+async function readToastLabor<T>(
+  restaurantGuid: string, stage: ClosingLaborStage, signal: AbortSignal,
+  read: (getPage: GetPage) => Promise<ReadResult<T>>,
+): Promise<ReadResult<T>> {
   const expired = () => signal.aborted || stage.expired();
-  if (expired() || !restaurantGuid) return null;
+  if (expired() || !restaurantGuid) return { status: "transport" };
   try {
     const { toastConfigured, toastGetPage } = await import("./toast/client");
-    if (!toastConfigured() || process.env.TOAST_FIXTURES === "1") return null;
-    const page = await toastGetPage<unknown>(path, restaurantGuid, signal, expired);
-    return expired() || page.nextPageToken !== null ? null : page.data;
+    if (!toastConfigured() || process.env.TOAST_FIXTURES === "1") return { status: "transport" };
+    const result = await read((path) => toastGetPage<unknown>(path, restaurantGuid, signal, expired));
+    return expired() ? { status: "transport" } : result;
   } catch {
-    return null;
+    return { status: "transport" };
   }
 }
 
-export async function inspectClosingLaborDate(
+export function readClosingLaborDate(
   restaurantGuid: string,
   day: string,
   stage: ClosingLaborStage,
   signal: AbortSignal,
   now: () => Date = () => new Date(),
-): Promise<ClosingLaborDay | null> {
-  const raw = await readTerminalPage(
-    "/labor/v1/timeEntries?businessDate=" + day.replaceAll("-", ""),
-    restaurantGuid, stage, signal,
-  );
-  if (raw === null) return null;
-  const observedAt = now();
-  const entries = projectClosingLaborEntries(raw, day);
-  if (entries === null) return null;
-  const evidence = verifyClosingLaborHours(entries, observedAt);
-  return signal.aborted || stage.expired() ? null : evidence;
+): Promise<ReadResult<ClosingLaborDay>> {
+  return readToastLabor<ClosingLaborDay>(restaurantGuid, stage, signal, async (getPage) => {
+    const page = await getPage("/labor/v1/timeEntries?businessDate=" + day.replaceAll("-", ""));
+    if (page.nextPageToken !== null) return { status: "population" };
+    const observedAt = now();
+    const entries = projectClosingLaborEntries(page.data, day);
+    return entries === null ? { status: "population" } : { status: "ok", value: verifyClosingLaborHours(entries, observedAt) };
+  });
+}
+
+export async function inspectClosingLaborDate(...args: Parameters<typeof readClosingLaborDate>): Promise<ClosingLaborDay | null> {
+  const result = await readClosingLaborDate(...args);
+  return result.status === "ok" ? result.value : null;
+}
+
+export function readClosingLaborRoster(
+  restaurantGuid: string,
+  employeeGuids: readonly string[],
+  stage: ClosingLaborStage,
+  signal: AbortSignal,
+): Promise<ReadResult<ClosingRoster>> {
+  return readToastLabor<ClosingRoster>(restaurantGuid, stage, signal, async (getPage) => {
+    const records: unknown[] = [];
+    const seenTokens = new Set<string>();
+    let path = "/labor/v1/employees";
+    for (let pages = 0; pages < ROSTER_PAGE_CAP; pages++) {
+      const { data, nextPageToken } = await getPage(path);
+      if (!Array.isArray(data) || records.length + data.length > ROSTER_RECORD_CAP) return { status: "population" };
+      records.push(...data);
+      if (nextPageToken === null) {
+        return { status: "ok", value: { size: records.length, names: projectClosingLaborNames(records, employeeGuids) } };
+      }
+      if (seenTokens.has(nextPageToken)) return { status: "population" };
+      seenTokens.add(nextPageToken);
+      path = "/labor/v1/employees?pageToken=" + encodeURIComponent(nextPageToken);
+    }
+    return { status: "population" };
+  });
 }
 
 export async function resolveClosingLaborNames(
@@ -50,7 +84,6 @@ export async function resolveClosingLaborNames(
   stage: ClosingLaborStage,
   signal: AbortSignal,
 ): Promise<readonly string[] | null> {
-  const raw = await readTerminalPage("/labor/v1/employees", restaurantGuid, stage, signal);
-  const names = projectClosingLaborNames(raw, employeeGuids);
-  return signal.aborted || stage.expired() ? null : names;
+  const result = await readClosingLaborRoster(restaurantGuid, employeeGuids, stage, signal);
+  return result.status === "ok" ? result.value.names : null;
 }

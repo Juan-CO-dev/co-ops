@@ -108,6 +108,26 @@ it("Renders every sealed state in both languages with its own qualification and 
 });
 
 describe("provisional closing lines in the rendered Labor section", () => {
+  it("Yesterday reports both automatic clock-outs and open shifts in English and Spanish", () => {
+    const run = setup(sealed(), sealed({ state: "auto", automaticCount: 1, openPeople: 1, openShifts: 2 }));
+    for (const language of LANGS) {
+      const t = translator(language);
+      const time = `${formatDateLabel(D, language)} · ${formatTime(OBSERVED, language)}`;
+      const line = run.drafts(language).find(({ label }) => label.startsWith(BEFORE[language]))!;
+      const clauses = [
+        t("digest.labor_money.closing.auto_one", { n: 1 }),
+        t("digest.labor_money.closing.previous_open_one", { time, n: 1 }),
+        t("digest.labor_money.closing.check_open_other", { n: 2 }),
+        t("digest.labor_money.closing.wait"),
+      ];
+      expect(line).toMatchObject({ tone: "info", unknown: true, text: clauses.join(" ") });
+      const mail = run.mail(language);
+      for (const body of [mail.html, mail.text]) {
+        for (const clause of clauses) expect(body).toContain(clause);
+      }
+    }
+  });
+
   it("A 00:30 ET confirmation uses absolute dates in English and Spanish", () => {
     const run = setup(sealed({ observedAt: LATE, openPeople: 1, openShifts: 1, openNames: ["Ari"] }), sealed(), NEXT);
     for (const language of LANGS) {

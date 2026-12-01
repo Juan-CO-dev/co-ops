@@ -819,6 +819,8 @@ it("DIGEST_LABOR_MONEY unset: no collector, no second Toast day read, no link, w
   };
   const client = createClient("https://synthetic.invalid", "synthetic", { global: { fetch: terminal } });
   const getService = vi.spyOn(service, "getServiceRoleClient").mockReturnValue(client);
+  const closingClient = vi.spyOn(service, "createServiceRoleClientWithFetch");
+  closingClient.mockClear();
   const get = vi.spyOn(toast, "toastGet").mockResolvedValue([]);
   const page = vi.spyOn(toast, "toastGetPage").mockResolvedValue({ data: [], nextPageToken: null });
   try {
@@ -839,6 +841,7 @@ it("DIGEST_LABOR_MONEY unset: no collector, no second Toast day read, no link, w
     const h = await run({ run: CLOSING, finalized: ONLY_A, switchOn: false });
     expect(h.shop.calls.map((call) => call.args)).toEqual([2]);
     expect(h.db.sent).toEqual([]);
+    expect(closingClient).not.toHaveBeenCalled();
     vi.stubEnv("DIGEST_LABOR_MONEY", "1");
     expect(buildIO(new Date(D)).laborMoney?.closing).toBeTypeOf("function");
   } finally {

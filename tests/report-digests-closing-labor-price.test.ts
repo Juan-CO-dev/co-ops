@@ -66,6 +66,30 @@ async function readAndPrice(week: unknown, priced: unknown = []) {
 }
 
 describe("closing labor wage evidence and straight-time cost", () => {
+  it("Validates only the priced shop's links, accepting GUIDs that satisfy the database check", async () => {
+    const base = snapshot();
+    const guid = `  ${"é😀 ".repeat(20)}abc😀  `;
+    const week = {
+      ...base,
+      toast_links: [
+        { ...base.toast_links[0]!, employee_guid: guid }, base.toast_links[1]!,
+        { location_id: B, employee_guid: "", user_id: "bad synthetic id" },
+      ],
+      user_links: [...base.user_links, { linked_at_location_id: B, user_id: BOB, sevenshifts_user_id: "bad id" }],
+    };
+    const { weekSource } = await readAndPrice(week);
+    const priced = proveClosingLaborWages({ ...input, weekSource, minuteRows: new Map([[guid, 120], ["test-employee-b", 61]]) });
+    expect(priced).toMatchObject({ unverified: false, links: 0, rows: [{ minutes: 120 }, { minutes: 61 }] });
+    expect(proveClosingLaborWages({ ...input, weekSource, locationId: B })).toMatchObject({ unverified: true, rows: [] });
+  });
+
+  it("Counts a role-specific-only wage as withheld when a default wage is missing", async () => {
+    const result = await readAndPrice({ ...snapshot(), wages: [wage(100, 1800, { role_id: 2 }), wage(101, 2100)] });
+    expect(result.cost).toMatchObject({ kind: "withheld", wages: 1, unverified: false });
+    expect(proveClosingLaborWages({ ...input, weekSource: result.weekSource }).roleSpecificOnly).toBe(1);
+    expect(result.calls.map(({ name }) => name)).toEqual(["fact_labor_week_source"]);
+  });
+
   it("One zero-cent wage among priced people withholds dollars.", async () => {
     const week = { ...snapshot(), wages: [wage(100, 1800), wage(101, 0)] };
     const { cost, calls, sb, weekSource } = await readAndPrice(week);

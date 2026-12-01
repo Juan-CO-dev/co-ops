@@ -36,3 +36,54 @@ it("a failed Toast or wage read yields a failed probe rather than zero counts", 
     await expect(probeClosingLabor(input)).rejects.toThrow("unverified");
   }
 });
+
+it("counts incomplete days and withholding reasons while pricing only proved days", async () => {
+  const input = fixture();
+  const paidDay = {
+    closedEmployeeGuids: ["private guid"], closedShiftCount: 1, paidMinutes: 60, autoClockOutCount: 0,
+    corroborationFailures: 0, employeeMinutes: new Map([["private guid", 60]]), openEmployeeGuids: ["private open"],
+  };
+  const clear = { unverified: false, links: 0, wages: 0, conflicts: 0, peopleWithTwoHourlyRates: 0, roleSpecificOnly: 0 };
+  const prove = vi.fn().mockReturnValue(clear).mockReturnValueOnce({ ...clear, links: 1, wages: 1, conflicts: 1, roleSpecificOnly: 1 });
+  const price = vi.fn()
+    .mockResolvedValueOnce({ kind: "priced", cents: 1_800 })
+    .mockResolvedValueOnce({ kind: "withheld", links: 0, wages: 0, conflicts: 0, unverified: true });
+  const readRoster = vi.fn()
+    .mockResolvedValueOnce({ size: 251, names: ["private first name"] })
+    .mockResolvedValueOnce({ size: 204, names: null });
+  const result = await probeClosingLabor({
+    ...input, prove, readDay: vi.fn().mockResolvedValue(paidDay).mockResolvedValueOnce(null),
+  }, { price, readRoster });
+  const [day, nextDay] = input.dates;
+  expect(result.diagnostics).toEqual([
+    { shop: "A", day, populationUnverified: 1, daysPriced: 0, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1, roleSpecificOnly: 0 } },
+    { shop: "B", day, populationUnverified: 0, daysPriced: 0, withheldByReason: { links: 1, wages: 1, conflicts: 1, unverified: 0, roleSpecificOnly: 1 } },
+    { shop: "A", day: nextDay, populationUnverified: 0, daysPriced: 1, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 0, roleSpecificOnly: 0 } },
+    { shop: "B", day: nextDay, populationUnverified: 0, daysPriced: 0, withheldByReason: { links: 0, wages: 0, conflicts: 0, unverified: 1, roleSpecificOnly: 0 } },
+  ]);
+  expect(price.mock.calls.map(([shop, day, , minutes]) => [shop.code, day, minutes])).toEqual(
+    input.shops.map((shop) => [shop.code, nextDay, paidDay.employeeMinutes]),
+  );
+  expect(readRoster.mock.calls).toEqual(input.shops.map((shop) => [shop, ["private open"]]));
+  expect(result.rosters).toEqual([
+    { shop: "A", rosterSize: 251, namesReadable: true }, { shop: "B", rosterSize: 204, namesReadable: false },
+  ]);
+  expect(JSON.stringify(result)).not.toMatch(/private|1800/);
+});
+
+it("reports a transport failure with shop, date and stage and keeps the raw error private", async () => {
+  const input = fixture();
+  input.readDay.mockRejectedValueOnce(Error("private transport detail"));
+  await expect(probeClosingLabor(input)).rejects.toThrow(
+    /^Closing labor probe unverified for shop A on 2026-10-07 at toastDay\. No measurements published\.$/,
+  );
+});
+
+it("skips shops without either Toast configuration or a shop code", async () => {
+  const { classifyProbeShops } = await import("../scripts/probe-labor-closing.mjs");
+  const connected = { id: "id-a", code: "A", toast_restaurant_guid: "private guid" };
+  expect(classifyProbeShops([
+    connected, { id: "id-b", code: "B", toast_restaurant_guid: null },
+    { id: "id-c", code: "", toast_restaurant_guid: "private guid" },
+  ])).toEqual({ shops: [connected], skipped: { noToast: ["B"], missingCode: 1 } });
+});
