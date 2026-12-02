@@ -12,6 +12,8 @@ Acquisition of the accounts-table lock uses the caller's lock timeout if it is n
 
 ## Sim evidence required for merge
 
+Recorded 2026-12-02 at pinned SHA 47870ff1: fingerprints 7736a5c688966794232ad5f860546234 before and 8bc3877b85d673b9f7e504acac2609bf after, on sim and prod. Seven forced cases, max forced hold 508 ms, max observed forced lock wait 49–104 ms.
+
 The sim runner requires the optional Node `pg` client, `SIM_DATABASE_URL` for the control connection, and `SIM_SUPABASE_SERVICE_ROLE_KEY` for the API requests. CC runs `node scripts/sim/vendor-import-binding-two-sessions.mjs --baseline-0293` before installing 0365 and `node scripts/sim/vendor-import-binding-two-sessions.mjs` afterward. The expected normalized fingerprints are `7736a5c688966794232ad5f860546234` before installation and `8bc3877b85d673b9f7e504acac2609bf` afterward.
 
 Each fixture leaves a temporary active synthetic owner in sim until cleanup. A hard kill can leave fixture rows behind. Use the `SIM-0365-` tag and the printed fixture IDs to identify residue.
@@ -20,12 +22,12 @@ Use synthetic fixtures and the real PostgREST paths. Capture the effective Postg
 
 | Evidence to attach to the PR and plan | Required observation | Measured value |
 | --- | --- | --- |
-| Pre-0365 control | 0293 accepts the price on its own shop after its initially unbound account becomes mapped there | Pending CC's sim run |
-| Writer first, insert and deactivation | Apply waits for the writer on the accounts relation in ShareLock, rereads after commit, and refuses the stale binding with zero price, lane or claim writes | Pending |
-| Apply first, insert and deactivation | Writer waits for apply on the accounts relation in RowExclusiveLock. One price commits and same-digest replay returns its stored result | Pending |
-| Representative multi-SKU apply and unrelated-vendor settings edit | Maximum measured wait in each direction without an artificial hold | Pending |
-| Global apply in flight, settings insert, shop apply | Hold a SKU row so global apply waits while holding the vendor row. The settings insert for that vendor waits on its FK check while holding RowExclusiveLock on accounts. Measure the shop apply's ShareLock wait on accounts until the insert clears | Pending |
-| API role settings | Effective statement and lock timeouts on sim and prod, plus READ COMMITTED isolation | Pending CC readback |
+| Pre-0365 control | 0293 accepts the price on its own shop after its initially unbound account becomes mapped there | PASS 2026-12-02 on sim: apply waited on `public.vendors` (waiter 1751356, blocker 1751355); same-shop price landed after the mapping committed |
+| Writer first, insert and deactivation | Apply waits for the writer on the accounts relation in ShareLock, rereads after commit, and refuses the stale binding with zero price, lane or claim writes | PASS: ShareLock ungranted, blocker = writer backend. Insert: hold 316 ms, wait 18–50 ms. Deactivate: hold 190 ms, wait 16–47 ms |
+| Apply first, insert and deactivation | Writer waits for apply on the accounts relation in RowExclusiveLock. One price commits and same-digest replay returns its stored result | PASS: RowExclusiveLock ungranted, blocker = apply backend. Insert: hold 195 ms, wait 13–49 ms. Deactivate: hold 188 ms, wait 29–65 ms |
+| Representative multi-SKU apply and unrelated-vendor settings edit | Maximum measured wait in each direction without an artificial hold | PASS, 24 ops. Forced unrelated insert: settings-first wait 15–52 ms, apply-first 49–104 ms. 4 runs with no hold (alternating first): apply ≤132 ms, edit ≤140 ms request time (upper bound on wait) |
+| Global apply in flight, settings insert, shop apply | Hold a SKU row so global apply waits while holding the vendor row. The settings insert for that vendor waits on its FK check while holding RowExclusiveLock on accounts. Measure the shop apply's ShareLock wait on accounts until the insert clears | PASS: hold 508 ms; shop apply ShareLock wait 31–67 ms behind the insert backend. Lock-timeout case: accounts wait gave up at 5093 ms (5 s clamp) |
+| API role settings | Effective statement and lock timeouts on sim and prod, plus READ COMMITTED isolation | Sim and prod identical (CC readback 2026-12-01/02): authenticator statement_timeout=8s, lock_timeout=8s; authenticated 8s; anon 3s; read committed |
 
 For the forced cases, require an ungranted relation lock on the accounts table in the expected mode and `pg_blocking_pids` naming the other API backend. A tuple or transaction-ID wait alone fails the proof. The writer-first first insert must refuse through PostgREST. Run only one digest at a time per batch. Missing measurements or an incorrect state, wait or blocker keeps the PR off the merge queue.
 

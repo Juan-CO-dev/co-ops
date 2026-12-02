@@ -1,6 +1,6 @@
 -- 0365_vendor_import_account_binding
 -- Authored 2026-11-30.
--- NOT YET APPLIED -- Juan gates prod
+-- APPLIED TO PROD 2026-12-02 (ledger 20261202193158; sim 20261202193108). Juan approved the always-active guard (no OFF switch) 2026-12-01.
 -- Plan: _plan/PLAN-vendor-binding.md under CC's rulings in _plan/RULINGS-followups-triage.md.
 -- Re-emit only 0293's shop apply. A winning invoice claim checks its frozen
 -- account map after serializing with the settings writer, before locking vendors.
