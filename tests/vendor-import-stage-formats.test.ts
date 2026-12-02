@@ -3,14 +3,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/session";
 import { buildXlsx, SMARTSHOP_HEADER } from "./helpers/xlsx-fixture";
 import { USFOODS_INVOICE_HEADER } from "@/lib/vendor-import-shared/adapters/usfoods-invoice";
+import { VENDOR_IMPORT_STALE_ACCOUNT_BINDING } from "@/lib/vendor-import-shared/model";
 
 const state = vi.hoisted(() => ({ tables: {} as Record<string, unknown[]>, staged: null as null | Record<string, unknown>,
   observations: [] as Array<Record<string, unknown>>, rpc: vi.fn(),
+  updateError: null as { message: string } | null, accountReads: 0,
   updates: [] as Array<{ table: string; patch: Record<string, unknown>; filters: Array<(r: Record<string, unknown>) => boolean> }> }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
 vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: () => ({
   from(table: string) {
+    if (table === "vendor_location_accounts") state.accountReads++;
     const filters: Array<(r: Record<string, unknown>) => boolean> = [];
     const result = () => (state.tables[table] ?? []).filter(r => filters.every(f => f(r as Record<string, unknown>)));
     const q = {
@@ -24,6 +27,7 @@ vi.mock("@/lib/supabase-server", () => ({ getServiceRoleClient: () => ({
         // An awaited update applies its patch to the rows its filters matched (the stale batch's retirement).
         if (update && update.filters === filters && !(update as { done?: boolean }).done) {
           (update as { done?: boolean }).done = true;
+          if (state.updateError) return Promise.resolve({ data: null, error: state.updateError }).then(resolve);
           for (const r of result()) Object.assign(r as Record<string, unknown>, update.patch);
           return Promise.resolve({ data: null, error: null }).then(resolve);
         }
@@ -63,7 +67,8 @@ function vendorNamed(name: string) {
 }
 
 beforeEach(() => {
-  state.staged = null; state.observations = []; state.updates = []; state.rpc.mockReset();
+  state.staged = null; state.observations = []; state.updates = []; state.updateError = null; state.rpc.mockReset();
+  state.accountReads = 0;
   state.tables = {
     locations: [{ id: shop, active: true }, { id: other, active: true }],
     vendor_items: [], sku_pack_levels: [], measure_units: [], vendor_price_history: [], vendor_location_accounts: [],
@@ -221,11 +226,135 @@ describe("a staged invoice batch is bound to the account mappings it was filtere
     expect(batches.find(b => b.id === batch)!.status).toBe("superseded");
   });
 
-  it("apply refuses a shop invoice batch staged without a recorded binding", async () => {
+  it.each([undefined, {}])("apply refuses a shop invoice batch with binding %j", async binding => {
     state.tables.vendor_location_accounts = mapped(shop, other);
     const view = await stageVendorImport(actor, vendor, { name: "InvoiceDetails.csv", text: twoAccounts() }, shop);
-    delete (state.tables.vendor_import_batches as Array<{ report: Record<string, unknown> }>)[0]!.report.account_binding;
-    expect(await code(applyVendorImport(actor, vendor, view.batch.id, view.decisions, view.expectedDigest))).toBe("stale_before_state");
+    view.batch.report.account_binding = binding;
+    await expect(applyVendorImport(actor, vendor, view.batch.id, view.decisions, view.expectedDigest))
+      .rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(view.batch.status).toBe("superseded");
+    expect(state.rpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("apply RPC refusals", () => {
+  const sku = "55555555-5555-4555-8555-555555555555";
+  const owner = { ...actor, user: { ...actor.user, role: "owner" as const } };
+  type StagedView = Awaited<ReturnType<typeof stageVendorImport>>;
+
+  async function stagePricedInvoice(location: string | null = shop): Promise<StagedView> {
+    state.tables.vendor_items = [{ id: sku, vendor_id: vendor, name: "TEST ITEM", item_number: "1000001", active: true, price_basis: "per_case", location_id: null }];
+    state.tables.sku_pack_levels = [
+      { sku_id: sku, id: "root", label: "case", contains_qty: 6, contains_level_id: "bag",
+        contains_measure_unit: null, display_ordinal: 0, active: true, location_id: null },
+      { sku_id: sku, id: "bag", label: "bag", contains_qty: 80, contains_level_id: null,
+        contains_measure_unit: "oz", display_ordinal: 1, active: true, location_id: null },
+    ];
+    state.tables.measure_units = [{ label: "oz", dimension: "weight", to_base_factor: 1, active: true }];
+    const text = invoice(invoiceLine("1", "90000001", "1000001", "10.0000"));
+    const view = await stageVendorImport(owner, vendor, { name: "InvoiceDetails.csv", text }, location);
+    expect(view.ops).toEqual([expect.objectContaining({ action: "sku.price_supersede", sku_id: sku })]);
+    state.rpc.mockClear();
+    return view;
+  }
+
+  function apply(view: StagedView) {
+    return applyVendorImport(owner, vendor, view.batch.id, view.decisions, view.expectedDigest);
+  }
+
+  function expectSingleRetirement(view: StagedView) {
+    expect(state.updates).toHaveLength(1);
+    const update = state.updates[0]!;
+    expect(update).toMatchObject({ table: "vendor_import_batches", patch: { status: "superseded" } });
+    const matches = (row: Record<string, unknown>) => update.filters.every(filter => filter(row));
+    const staged = { id: view.batch.id, vendor_id: vendor, status: "staged" };
+    expect(matches(staged)).toBe(true);
+    expect(matches({ ...staged, id: other })).toBe(false);
+    expect(matches({ ...staged, vendor_id: other })).toBe(false);
+    expect(matches({ ...staged, status: "applied" })).toBe(false);
+  }
+
+  it.each([false, true])("RPC binding refusal retires only the staged batch and returns 409 (concurrent apply: %s)", async alreadyApplied => {
+    const view = await stagePricedInvoice();
+    const sibling = { ...view.batch, id: other };
+    state.tables.vendor_import_batches!.push(sibling);
+    state.rpc.mockImplementationOnce(async () => {
+      if (alreadyApplied) view.batch.status = "applied";
+      return { data: null, error: { code: "P0001", message: VENDOR_IMPORT_STALE_ACCOUNT_BINDING } };
+    });
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(state.rpc).toHaveBeenCalledExactlyOnceWith("apply_vendor_import_shop", {
+      p_batch_id: view.batch.id, p_plan_digest: view.expectedDigest, p_actor: owner.user.id, p_ops: view.ops,
+    });
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe(alreadyApplied ? "applied" : "superseded");
+    expect(sibling.status).toBe("staged");
+  });
+
+  it.each([VENDOR_IMPORT_STALE_ACCOUNT_BINDING, "stale_before_state", "foreign_sku"])("surfaces a retirement write error after %s", async message => {
+    const view = await stagePricedInvoice();
+    state.rpc.mockResolvedValueOnce({ data: null, error: { code: "P0001", message } });
+    state.updateError = { message: "update failed" };
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 503, code: "import_unavailable" });
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe("staged");
+  });
+
+  it.each([
+    [shop, "apply_vendor_import_shop", "55P03", "lock timeout"],
+    [shop, "apply_vendor_import_shop", "57014", "statement timeout"],
+    [shop, "apply_vendor_import_shop", "40P01", "deadlock detected"],
+    [shop, "apply_vendor_import_shop", "40001", "could not serialize access"],
+    [shop, "apply_vendor_import_shop", "P0001", "isolation_not_read_committed"],
+    [null, "apply_vendor_import", "55P03", "lock timeout"],
+    [null, "apply_vendor_import", "57014", "statement timeout"],
+    [null, "apply_vendor_import", "40P01", "deadlock detected"],
+    [null, "apply_vendor_import", "40001", "could not serialize access"],
+  ])("keeps the batch staged for a retry (%s, %s, %s, %s)", async (location, rpc, dbCode, message) => {
+    const view = await stagePricedInvoice(location);
+    state.rpc.mockResolvedValueOnce({ data: null, error: { code: dbCode, message } });
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 503, code: "import_unavailable" });
+    expect(state.rpc).toHaveBeenCalledExactlyOnceWith(rpc, expect.objectContaining({ p_batch_id: view.batch.id }));
+    expect(state.updates).toEqual([]);
+    expect(view.batch.status).toBe("staged");
+  });
+
+  it("refuses a scalar binding before reading the account map or applying", async () => {
+    const view = await stagePricedInvoice();
+    Object.assign(view.batch.report, { account_binding: "90000001" });
+    const accountReads = state.accountReads;
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(state.accountReads).toBe(accountReads);
+    expect(state.rpc).not.toHaveBeenCalled();
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe("superseded");
+  });
+
+  it.each([null, { "90000001": other }])("refuses a present invalid binding on another shop adapter (%j)", async binding => {
+    const view = await stagePricedInvoice();
+    view.batch.adapter = "usfoods-moxe-list";
+    Object.assign(view.batch.report, { account_binding: binding });
+
+    await expect(apply(view)).rejects.toMatchObject({ status: 409, code: "stale_before_state" });
+    expect(state.rpc).not.toHaveBeenCalled();
+    expectSingleRetirement(view);
+    expect(view.batch.status).toBe("superseded");
+  });
+
+  it("replays the committed result after the account binding changes", async () => {
+    const view = await stagePricedInvoice();
+    view.batch.status = "applied";
+    state.tables.vendor_location_accounts = [{ vendor_id: vendor, location_id: other, account_number: "90000001", active: true }];
+    const result = { batch_id: view.batch.id, plan_digest: view.expectedDigest, ops: [], non_atomic: [] };
+    state.rpc.mockResolvedValueOnce({ data: result, error: null });
+
+    await expect(apply(view)).resolves.toEqual(result);
+    expect(state.rpc).toHaveBeenCalledExactlyOnceWith("apply_vendor_import_shop", expect.objectContaining({ p_plan_digest: view.expectedDigest }));
+    expect(state.updates).toEqual([]);
   });
 });
 
