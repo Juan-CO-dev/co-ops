@@ -41,6 +41,8 @@ const ALLOWLIST: Record<string, string> = {};
  * them on 2026-11-29 (hotfix 0363). Each dynamic UPDATE among them carries a WHERE (`... where id = $2`);
  * `catering_refund_parts_ready` executes a select. ANY change (a re-emission, an edit, a second `execute`) fails the guard
  * naming the function: read the new `execute` statements, then update the entry.
+ * 0351's two census readers (read 2026-12-03, #612): each `return query execute`s a UNION of SELECTs it builds from
+ * information_schema (`... where <col> is not null` / a regexp over jsonb), plus the registry; no UPDATE / DELETE.
  */
 const DYNAMIC_REVIEWED: Record<string, { reviewedIn: string; bodyMd5: string; executes: number }> = {
   "public.apply_sku_pack_change(uuid, uuid, jsonb, uuid, uuid, text, uuid, boolean, jsonb, uuid, jsonb)":
@@ -49,6 +51,10 @@ const DYNAMIC_REVIEWED: Record<string, { reviewedIn: string; bodyMd5: string; ex
     { reviewedIn: "0324_sku_pack_back_to_default.sql", bodyMd5: "29c52a3016a6d51a949653589038f52e", executes: 3 },
   "public.catering_refund_parts_ready()":
     { reviewedIn: "0359_catering_refund_mirror.sql", bodyMd5: "5c042757dd95c21d8d8475d43bbf650b", executes: 1 },
+  "public.toast_snapshot_reference_ids()":
+    { reviewedIn: "0351_toast_snapshot_dedup.sql", bodyMd5: "19444ca942157937a69ec60c02f6929c", executes: 1 },
+  "public.toast_snapshot_evidence_ids()":
+    { reviewedIn: "0351_toast_snapshot_dedup.sql", bodyMd5: "f2af4062b2ffaa749289a50851c459e6", executes: 1 },
 };
 /** Each live dynamic body vs its reviewed pin: [] = every one is the reviewed text. */
 const dynamicDrift = (defs: Iterable<Def>) => [...defs].filter((d) => d.dynamic).flatMap((d) => {
