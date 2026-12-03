@@ -120,7 +120,7 @@ export default async function CateringPipelinePage({
   const deliveryStates = "ok" in delivery && delivery.ok ? delivery.states : null;
 
   return (
-    <main className="mx-auto max-w-2xl md:max-w-3xl lg:max-w-5xl xl:max-w-6xl px-4 pb-32 pt-4 sm:px-6">
+    <main className="mx-auto min-w-0 w-full max-w-2xl md:max-w-3xl lg:max-w-5xl xl:max-w-6xl px-4 pb-32 pt-4 sm:px-6">
       <div className="mb-3">
         <BackLink />
       </div>
