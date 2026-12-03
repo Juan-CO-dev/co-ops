@@ -1,5 +1,6 @@
 -- Migration 0351_toast_snapshot_dedup
 -- AUTHORED 2026-11-19 (Toast duplicate cleanup PR 2, CO Claude). NOT YET APPLIED -- GATE CC/JUAN: sim first (with the sim two-session proof), then prod on Juan's word, in the quiet window (04:00-08:45 UTC). Apply AFTER 0347.
+-- APPLIED TO PROD 2026-11-28 (schema_migrations version 20261128050408, name '0351_toast_snapshot_dedup'), after sim. The line above is the authoring-time gate note, kept as history.
 -- NUMBER: 0347 is the highest on main; 0348-0350 are claimed by open PRs (#606 / #607 / #608), so this file takes 0351.
 -- It does not depend on them and they do not depend on it (any order).
 -- Plan: CHIEF 03-PROJECTS/co-ops/2026-11-15-juan-product-notes/toast-churn-cleanup-plan-r4.md (r3 + r2 section 4 before it).
