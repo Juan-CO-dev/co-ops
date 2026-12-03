@@ -1,3 +1,5 @@
+export const VENDOR_IMPORT_STALE_ACCOUNT_BINDING = "stale_before_state:account_binding";
+
 /** Offline vendor observations, not SKU writes. Decimal cents retain /lb precision. */
 export interface ExportRow {
   vendor: string;

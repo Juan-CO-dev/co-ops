@@ -19,8 +19,15 @@ import { DEFAULT_OPS_ALERT_EMAIL } from "@/lib/jobs-registry";
 import { easternBoundary, easternDay } from "@/lib/job-watch";
 import { listReports } from "@/lib/reports-hub";
 import { loadShopV2Facts } from "@/lib/report-digests-v2";
+import { createScheduleReader } from "@/lib/report-digests-schedule";
+import { buildLaborMoneyIO } from "@/lib/report-digests-labor";
+import { createClosingLaborReader } from "@/lib/report-digests-closing-labor";
+import type { ScheduleReader, ShopSchedule } from "@/lib/report-digests-schedule-shared";
 import { selectAllRows } from "@/lib/supabase-paginate";
 import { refundEventAmounts, type RefundEventRow } from "@/lib/catering/refund-events-shared";
+import { cateringRefundsObserveOn, cateringRefundsOn } from "@/lib/catering/refunds-shared";
+import { CATERING_REFUND_ISSUE_KINDS, type CateringRefundIssueFact, type CateringRefundShopFact } from "@/lib/report-digests-refunds-compose";
+import { validReportDate } from "@/lib/report-range";
 import { etCalendarDate } from "@/lib/operational-day";
 import { readNotInToast } from "@/lib/catering/not-in-toast";
 import { resolveRefs } from "@/lib/catering/prep-demand";
@@ -58,6 +65,7 @@ import {
   type DigestAlert,
   type DigestIO,
   type DigestRunSummary,
+  type FactsSource,
   type SendStore,
 } from "@/lib/report-digests-engine";
 import { packageIO } from "@/lib/report-package";
@@ -151,7 +159,17 @@ async function count(q: PromiseLike<{ count: number | null; error: { message: st
   return n ?? 0;
 }
 
-export async function loadShopDayFacts(sb: Sb, location: { id: string; name: string }, day: string, now: Date = new Date()): Promise<ShopDayFacts> {
+/**
+ * `opts.schedule`: the run's one schedule reader, passed through to the v2 facts (digests round 3, PR 2).
+ * `opts.onSource` (PR 4, CC addendum A4-2): called ONCE, synchronously, with this load's SOURCE promise: it follows
+ * the v2 facts load, which never rejects and holds the digest's own Toast pull. The parts below are joined with
+ * `Promise.all`, so this function's own promise can reject early (a failed deliveries page) while that pull is still
+ * WRITING; a caller that must not certify anything until the write is over waits on the source promise too. It
+ * resolves with whether the write's outcome is KNOWN (`toastWriteUncertain`; post-build review, Astra R3). With no
+ * callback this function is exactly what it was.
+ */
+export async function loadShopDayFacts(sb: Sb, location: { id: string; name: string }, day: string, now: Date = new Date(),
+  opts: { schedule?: ScheduleReader; onSource?: (source: Promise<FactsSource>) => void } = {}): Promise<ShopDayFacts> {
   const [reports, deliveries, tosses, storeRunsPending, tasks, v2] = await Promise.all([
     listReports(sb, { viewer: SYSTEM_VIEWER, locationId: location.id, dateFrom: day, dateTo: day }),
     selectAllRows<{ match_state: string; receipt_url: string | null }>((from, to) =>
@@ -162,8 +180,15 @@ export async function loadShopDayFacts(sb: Sb, location: { id: string; name: str
       .eq("location_id", location.id).eq("pending_review", true).eq("active", true), "store runs"),
     selectAllRows<{ report_type: string }>((from, to) =>
       sb.from("report_assignments").select("report_type").eq("location_id", location.id).eq("operational_date", day).eq("active", true).order("id").range(from, to)),
-    // Digest v2 (GO 2026-10-08): fail-soft per area, never throws, never writes.
-    loadShopV2Facts(sb, location.id, day, now),
+    // Digest v2 (GO 2026-10-08): fail-soft per area, never throws. (Its labor area pulls Toast for D: the source.)
+    ((): ReturnType<typeof loadShopV2Facts> => {
+      const v2Load = loadShopV2Facts(sb, location.id, day, now, { schedule: opts.schedule });
+      opts.onSource?.(v2Load.then(
+        (v2): FactsSource => ({ writeUncertain: toastWriteUncertain(v2.labor), ...(toastNotConnected(v2.labor) ? { notConnected: true } : {}) }),
+        (): FactsSource => ({ writeUncertain: true }),
+      ));
+      return v2Load;
+    })(),
   ]);
   // PM findings (Astra P2): the list loader carries no PM signals, so read the live evaluations of
   // the day's PM report(s) here. A failed read is "not assessed", never "All good".
@@ -265,9 +290,78 @@ async function loadRefundsYesterday(sb: Sb, y: { startIso: string; endExclusiveI
       .gte("paid_at", y.startIso).lt("paid_at", y.endExclusiveIso).order("id").range(from, to));
 }
 
-export async function loadCateringFacts(sb: Sb, today: string, now: Date): Promise<CateringFacts> {
+async function refundQuoteLocations(sb: Sb, refunds: RefundRow[]) {
+  const ids = [...new Set(refunds.map((row) => row.quote_id))];
+  const locations = new Map<string, string | null>();
+  if (ids.length) {
+    const { data, error } = await sb.from("catering_quotes").select("id, location_id").in("id", ids);
+    if (error) throw new Error(`refund quotes: ${error.message}`);
+    for (const q of (data ?? []) as Array<{ id: string; location_id: string | null }>) locations.set(q.id, q.location_id);
+  }
+  return locations;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const issueKinds = new Set<string>(CATERING_REFUND_ISSUE_KINDS);
+function validIssue(v: unknown): v is CateringRefundIssueFact {
+  return isRecord(v) && typeof v.kind === "string" && issueKinds.has(v.kind) && isCount(v.count) && v.count > 0 &&
+    (v.earlierSuccessDay == null || (typeof v.earlierSuccessDay === "string" && validReportDate(v.earlierSuccessDay)));
+}
+function validShop(v: unknown, allowed: ReadonlySet<string | null>): v is CateringRefundShopFact {
+  return isRecord(v) && (v.locationId === null || typeof v.locationId === "string") && allowed.has(v.locationId) &&
+    isCount(v.chargeEventCount) && isCount(v.chargeEventCents) &&
+    (v.chargeEventCount === 0) === (v.chargeEventCents === 0) && v.chargeEventCount <= v.chargeEventCents &&
+    isCount(v.approximateDateCount) && v.approximateDateCount <= v.chargeEventCount &&
+    Array.isArray(v.issues) && v.issues.length <= issueKinds.size && v.issues.every(validIssue) &&
+    new Set(v.issues.map((i) => i.kind)).size === v.issues.length;
+}
+
+/** The DB chooses the source and computes live facts in the same snapshot. Fail the entire refund section on drift. */
+export async function loadScopedCateringRefunds(sb: Sb, today: string, now: Date, scope: readonly (string | null)[]):
+  Promise<Pick<CateringFacts, "refundsYesterday" | "refundDigest">> {
+  const y = etDayRange(addDays(today, -1));
+  const allowed = new Set(scope);
+  const panelAvailable = cateringRefundsOn(process.env);
+  const unavailable: Pick<CateringFacts, "refundsYesterday" | "refundDigest"> = {
+    refundsYesterday: [], refundDigest: { kind: "unavailable", panelAvailable },
+  };
+  try {
+    const { data, error } = await sb.rpc("catering_refund_digest_facts", {
+      p_start: y.startIso, p_end: y.endExclusiveIso, p_as_of: now.toISOString(), p_scope: [...allowed],
+    });
+    if (error || !isRecord(data) || data.version !== 2 || data.source !== "charge_events" ||
+        typeof data.checkedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(data.checkedAt) ||
+        !validReportDate(data.checkedAt.slice(0, 10)) || !Number.isFinite(Date.parse(data.checkedAt)) ||
+        !isRecord(data.coverage) || typeof data.coverage.noticesOn !== "boolean") return unavailable;
+    const observation = data.coverage.observation;
+    if (observation !== "paused" && observation !== "limited" && observation !== "active") return unavailable;
+    if (Array.isArray(data.shops) && data.shops.length === allowed.size &&
+        data.shops.every((s): s is CateringRefundShopFact => validShop(s, allowed)) &&
+        new Set(data.shops.map((s) => s.locationId)).size === allowed.size) {
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: data.shops, panelAvailable, coverage: {
+        observation: cateringRefundsObserveOn(process.env) ? observation : "paused",
+        noticesOn: data.coverage.noticesOn,
+      } } };
+    }
+  } catch {
+    // Transport failures must still allow the rest of the catering email to compose.
+  }
+  return unavailable;
+}
+
+/**
+ * `opts.schedule` (digests round 3, PR 2): the run's one schedule reader. Every active shop's published schedule for
+ * [today, tomorrow] is read in parallel with everything below (nothing waits on it; the reader never throws) and
+ * lands in `schedule` by shop id. No reader = no `schedule` key (no staffing line at all).
+ */
+export async function loadCateringFacts(sb: Sb, today: string, now: Date, opts: { schedule?: ScheduleReader; refundsLoadedPerRecipient?: boolean } = {}): Promise<CateringFacts> {
   const activeShops = await selectAllRows<{ id: string }>((from, to) =>
     sb.from("locations").select("id").eq("active", true).order("id").range(from, to));
+  const reader = opts.schedule;
+  const schedulePending = reader
+    ? Promise.all(activeShops.map(async (shop) => [shop.id, await scheduleWindow(reader, shop.id, today, addDays(today, 1))] as const))
+    : null;
   const toRingInToast = await readNotInToast(sb, activeShops.map((shop) => shop.id), { from: today, through: today });
   const yesterday = addDays(today, -1);
   const tomorrow = addDays(today, 1);
@@ -328,15 +422,9 @@ export async function loadCateringFacts(sb: Sb, today: string, now: Date): Promi
       sb.from("catering_quotes").select("id, location_id, total_cents").gte("sent_at", y.startIso).lt("sent_at", y.endExclusiveIso).order("id").range(from, to)),
     selectAllRows<{ id: string; location_id: string; expires_at: string | null }>((from, to) =>
       sb.from("catering_quotes").select("id, location_id, expires_at").eq("status", "sent").is("superseded_at", null).order("id").range(from, to)),
-    loadRefundsYesterday(sb, y),
+    opts.refundsLoadedPerRecipient ? [] : loadRefundsYesterday(sb, y),
   ]);
-  const refundQuoteIds = [...new Set(refunds.map((r) => r.quote_id))];
-  const refundLoc = new Map<string, string>();
-  if (refundQuoteIds.length > 0) {
-    const { data, error } = await sb.from("catering_quotes").select("id, location_id").in("id", refundQuoteIds);
-    if (error) throw new Error(`refund quotes: ${error.message}`);
-    for (const q of (data ?? []) as Array<{ id: string; location_id: string }>) refundLoc.set(q.id, q.location_id);
-  }
+  const refundLoc = await refundQuoteLocations(sb, refunds);
 
   const facts: CateringLeadFact[] = [...leads.values()].map((l) => {
     const q = accepted.get(l.id);
@@ -376,7 +464,46 @@ export async function loadCateringFacts(sb: Sb, today: string, now: Date): Promi
     openQuotes: openQuotes.filter((q) => !q.expires_at || Date.parse(q.expires_at) > now.getTime()).map((q) => ({ id: q.id, locationId: q.location_id })),
     refundsYesterday: refunds.map((r) => ({ locationId: refundLoc.get(r.quote_id) ?? null, amountCents: r.amount_cents })),
     readiness, staff,
+    ...(schedulePending ? { schedule: Object.fromEntries(await schedulePending) } : {}),
   };
+}
+
+/**
+ * Is the outcome of the digest's own Toast pull for day D NOT known? (post-build review, Astra R3.) The pull upserts
+ * time entries; when it fails or hits its deadline the HTTP request is aborted at the client, and whether the database
+ * still commits the write is not known. Decided from what the labor area reports (`laborForDigest`,
+ * lib/report-digests-v2.ts):
+ *   ok                                    the pull finished and its rows were read: known
+ *   unavailable "labor_off"               no pull was attempted: nothing was written
+ *   unavailable "no_labor"                the pull finished; D simply has no entries: known
+ *   unavailable "labor_not_connected"     the shop has no Toast connection: no pull was attempted, nothing was written
+ *   unavailable "labor_pull_failed"       the pull failed or was cut: NOT known
+ *   anything else, an error, no answer    NOT known (fail closed)
+ */
+export function toastWriteUncertain(labor: Loaded<unknown> | undefined): boolean {
+  if (!labor) return true;
+  if (labor.kind === "ok") return false;
+  if (labor.kind === "unavailable") return !(labor.reason === "labor_off" || labor.reason === "no_labor" || labor.reason === "labor_not_connected");
+  return true;
+}
+
+/** Fix round 2 (CC ruling D-4): the shop has no Toast connection, so labor money is not applicable to it. */
+export function toastNotConnected(labor: Loaded<unknown> | undefined): boolean {
+  return !!labor && labor.kind === "unavailable" && labor.reason === "labor_not_connected";
+}
+
+/**
+ * One shop's window from the reader. It never throws; a throw would still be "not available", never a lost digest.
+ * F8 (PR 2 fix round): the log line is ONE fixed code and nothing from the error, because a reader's thrown message
+ * could carry response text or a credential. A synchronous throw from `shopWindow` lands here too (it is awaited
+ * inside the try). Exported for the loader test only.
+ */
+export async function scheduleWindow(reader: ScheduleReader, locationId: string, from: string, to: string): Promise<Loaded<ShopSchedule>> {
+  try { return await reader.shopWindow(locationId, from, to); }
+  catch {
+    console.error("[digests] schedule: reader_threw");
+    return { kind: "error" };
+  }
 }
 
 /**
@@ -553,8 +680,13 @@ export async function alertDigestProblem(sb: Sb, a: DigestAlert, now: Date): Pro
   }
 }
 
-function buildIO(now: Date): DigestIO {
+export function buildIO(now: Date): DigestIO {
   const sb = getServiceRoleClient();
+  // ONE schedule reader per run, shared by the shop and the catering loaders (S6): it memoizes by company and
+  // window, so a window is read once however many shops, recipients and digests need it.
+  const schedule = createScheduleReader(sb);
+  const laborMoney = buildLaborMoneyIO({ closing: createClosingLaborReader });
+  const refundsLoadedPerRecipient = process.env.CATERING_REFUND_DIGEST === "1";
   return {
     now,
     baseUrl: appUrl(),
@@ -563,14 +695,20 @@ function buildIO(now: Date): DigestIO {
     directory: () => loadDigestDirectory(sb),
     sendLog: (days) => loadSendLog(sb, days),
     finalizedClosings: (days) => loadFinalizedClosings(sb, days),
-    shopFacts: (location, day) => loadShopDayFacts(sb, location, day, now),
-    cateringFacts: (today) => loadCateringFacts(sb, today, now),
+    shopFacts: (location, day, onSource) => loadShopDayFacts(sb, location, day, now, { schedule, onSource }),
+    cateringFacts: (today) => loadCateringFacts(sb, today, now, { schedule, refundsLoadedPerRecipient }),
+    ...(refundsLoadedPerRecipient ? {
+      cateringRefunds: (today: string, scope: readonly (string | null)[]) => loadScopedCateringRefunds(sb, today, now, scope),
+    } : {}),
     store: supabaseSendStore(sb),
     sendEmail: (m) => sendEmail({ ...m, from: teamFrom() }),
     sha: (content) => createHash("sha256").update(content).digest("hex"),
     alert: (a) => alertDigestProblem(sb, a, now),
     // Exports PR: the scheduled CSV/PDF package (Pete at close; the accountant once enabled).
     packages: packageIO(sb, now),
+    // Labor money (digests round 3, PR 4): present ONLY with DIGEST_LABOR_MONEY=1 and the business report's three
+    // switches. Off (the default) = the key is absent: no pre-load, no labor-money read, no settings read, no new line.
+    ...(laborMoney ? { laborMoney } : {}),
     async recordRun(summary: DigestRunSummary) {
       await audit({ ...auditBase, action: "digest.run", resourceTable: "report_digest_sends", metadata: { ...summary } });
     },

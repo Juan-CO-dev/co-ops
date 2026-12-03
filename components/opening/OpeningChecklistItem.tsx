@@ -211,7 +211,8 @@ export function OpeningChecklistItem({
               type="button"
               onClick={() => setAddonOpen(true)}
               className="
-                self-start text-xs font-medium uppercase tracking-[0.12em]
+                self-start min-h-[44px] inline-flex items-center px-2
+                text-xs font-medium uppercase tracking-[0.12em]
                 text-co-text-muted hover:text-co-text
                 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-co-gold/60
               "

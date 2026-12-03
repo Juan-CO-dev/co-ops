@@ -37,7 +37,21 @@ export class Provider {
 import { describe, expect, it, vi } from "vitest";
 import { classifyProviderResult, runClosingDigestsWith, runDigestTickWith, type ClaimRow, type DigestAlert, type DigestIO, type FinishGuard, type SendOutcome } from "@/lib/report-digests-engine";
 import { DEFAULT_DIGEST_SETTINGS, type DigestSettings, type RecipientOverride, type SendLogRow } from "@/lib/report-digests-shared";
-import type { CateringFacts, ShopDayFacts } from "@/lib/report-digests-compose";
+import type { CateringFacts, Envelope, ShopDayFacts } from "@/lib/report-digests-compose";
+import { digestAccessFor, digestCan } from "@/lib/report-digests-access-shared";
+import { NO_ACCESS_VIEWER } from "@/lib/report-digests-links";
+
+/** Digests round 3: every envelope the engine composes with, recorded (the renderers still run for real). */
+const envelopes = vi.hoisted(() => [] as Array<{ kind: string; env: Envelope }>);
+vi.mock("@/lib/report-digests-compose", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/report-digests-compose")>();
+  return {
+    ...real,
+    renderShopDigest: (f: Parameters<typeof real.renderShopDigest>[0], env: Envelope) => { envelopes.push({ kind: "shop", env }); return real.renderShopDigest(f, env); },
+    renderUnifiedDigest: (a: Parameters<typeof real.renderUnifiedDigest>[0], env: Envelope) => { envelopes.push({ kind: "unified", env }); return real.renderUnifiedDigest(a, env); },
+    renderCateringDigest: (f: Parameters<typeof real.renderCateringDigest>[0], s: Parameters<typeof real.renderCateringDigest>[1], env: Envelope) => { envelopes.push({ kind: "catering", env }); return real.renderCateringDigest(f, s, env); },
+  };
+});
 
 const A = { id: "aaaaaaaa-0000-4000-8000-000000000001", name: "Shop A" };
 const B = { id: "bbbbbbbb-0000-4000-8000-000000000002", name: "Shop B" };
@@ -241,6 +255,18 @@ describe("03:00 ET fallback", () => {
 });
 
 describe("catering morning digest", () => {
+  it("shares one refund read only among recipients with the same permitted shop set", async () => {
+    const at = makeIO({ now: "2026-10-07T11:00:00Z" });
+    const scopes: Array<readonly (string | null)[]> = [];
+    at.io.cateringRefunds = async (day, scope) => {
+      expect(day).toBe(DAY);
+      scopes.push(scope);
+      return { refundsYesterday: [], refundDigest: { kind: "live", shops: [], panelAvailable: false, coverage: { observation: "paused", noticesOn: false } } };
+    };
+    await runDigestTickWith(at.io);
+    expect(scopes).toHaveLength(3);
+    expect(scopes).toEqual(expect.arrayContaining([[A.id], [B.id], [A.id, B.id, null]]));
+  });
   it("goes out at the setting to Keith (no email → logged skip), each GM for their shop, and level 8+", async () => {
     const before = makeIO({ now: "2026-10-07T10:59:00Z" });
     await runDigestTickWith(before.io);
@@ -652,5 +678,50 @@ describe("digest deep links (2026-11-23): built per recipient, never a resend", 
     const firstKeys = new Set(one.sent.map((m) => m.key));
     expect(two.sent.filter((m) => firstKeys.has(m.key))).toEqual([]);
     expect(one.provider.calls.length + two.provider.calls.length).toBe(one.sent.length + two.sent.length);
+  });
+});
+
+describe("digests round 3: the engine sets the recipient's DATA access on every send", () => {
+  it("every envelope carries access = digestAccessFor(its own viewer): shop, unified and catering", async () => {
+    envelopes.length = 0;
+    const { io, sent } = makeIO({ now: "2026-10-08T02:30:00Z", finalized: { [DAY]: [A.id, B.id] } });
+    await runClosingDigestsWith(io, B.id, DAY);
+    const morning = makeIO({ now: "2026-10-08T11:05:00Z", finalized: { [DAY]: [A.id, B.id] } });
+    await runDigestTickWith(morning.io);
+    expect(new Set(envelopes.map((e) => e.kind))).toEqual(new Set(["shop", "unified", "catering"]));
+    expect(sent.length).toBeGreaterThan(0);
+    // O-5 (PR 2 fix round): the expected delivery is worked out from THIS test's directory fixture (`users` + the default
+    // memberships: gm-a at Shop A, gm-b at Shop B, the MoO and the owner with none; Keith has no email), never read back
+    // from the value under test. Shop digest = that GM's own shop; unified = every active shop; catering = the
+    // recipient's resolved shops (a GM's membership shops, level 8+ every shop).
+    const ALL = [A.id, B.id];
+    const recipientOf = (v: Envelope["viewer"]) =>
+      v?.role === "gm" && v.locations.length === 1 && v.locations[0] === A.id ? "gm-a"
+        : v?.role === "gm" && v.locations.length === 1 && v.locations[0] === B.id ? "gm-b"
+          : v?.role === "moo" ? "moo" : v?.role === "owner" ? "own" : "unexpected";
+    const SHOP_OF: Record<string, string> = { "gm-a": A.id, "gm-b": B.id };
+    const CATERING_SHOPS: Record<string, string[]> = { "gm-a": [A.id], "gm-b": [B.id], moo: ALL, own: ALL };
+    for (const { kind, env } of envelopes) {
+      const who = recipientOf(env.viewer);
+      expect(who, JSON.stringify(env.viewer)).not.toBe("unexpected");
+      const expected = kind === "shop" ? { kind: "gm_shop", shops: [SHOP_OF[who]!] }
+        : kind === "unified" ? { kind: "unified", shops: ALL }
+          : { kind: "catering", shops: CATERING_SHOPS[who]! };
+      if (kind === "shop") expect(SHOP_OF[who], `${who} is not a shop-digest recipient`).toBeDefined();
+      if (kind === "unified") expect(["moo", "own"]).toContain(who);
+      expect(env.access, `${kind} ${who}`).not.toBeNull();
+      expect(env.access!.viewer, `${kind} ${who}`).toEqual(env.viewer);
+      expect(env.access!.digest, `${kind} ${who}`).toEqual(expected);
+    }
+    // The GM of Shop A gets their own shop's data, never Shop B's; the owner gets both.
+    const gmA = envelopes.find((e) => e.env.viewer?.role === "gm" && e.env.viewer.locations.includes(A.id))!.env;
+    expect(digestCan(gmA.access, "sales_detail", { locationId: A.id, day: DAY })).toBe(true);
+    expect(digestCan(gmA.access, "sales_detail", { locationId: B.id, day: DAY })).toBe(false);
+  });
+
+  it("an unresolvable recipient's viewer (NO_ACCESS_VIEWER) yields an access that can do nothing", () => {
+    const none = digestAccessFor(NO_ACCESS_VIEWER);
+    expect(none).toEqual({ viewer: NO_ACCESS_VIEWER });
+    for (const locationId of [A.id, B.id, "all"]) expect(digestCan(none, "sales_detail", { locationId, day: DAY })).toBe(false);
   });
 });

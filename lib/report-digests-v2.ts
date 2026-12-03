@@ -13,6 +13,8 @@ import { loadCapturedToastDay } from "@/lib/toast/captured-day";
 import { summarizeLabor, weekStart, type LaborEntryFact, type LaborSummary } from "@/lib/toast/labor-shared";
 import { laborPullEnabled, runToastLaborPull } from "@/lib/toast/labor";
 import { addDays, etDayRange } from "@/lib/report-digests-shared";
+import type { ScheduleReader, ShopSchedule } from "@/lib/report-digests-schedule-shared";
+import { mergeBreakdown, SALES_WINDOW_CONCURRENCY, type BreakdownRaw, type DailyRaw, type SalesDimension } from "@/lib/sales-reports-shared";
 import {
   cutoffsTomorrow,
   deliveriesLookahead,
@@ -34,6 +36,8 @@ import {
   type PeopleFacts,
   type PoFact,
   type ReceivingFacts,
+  salesDetailTotals,
+  type SalesDetailFacts,
   type SalesFacts,
   type SalesSummaryInput,
   type ShopV2Facts,
@@ -96,6 +100,89 @@ export async function loadSales(sb: Sb, locationId: string, day: string): Promis
     // The pulse's own refusal: a live check with no amount is unknown money, never $0.
     if (e instanceof Error && e.message === "capture_pulse_amount_missing") return unavailable("amount_missing");
     throw e;
+  }
+}
+
+// ── Sales detail (digests round 3, PR 3) ─────────────────────────────────────────────────────
+
+/** The whole Sales-detail area's deadline (plan §7: 8 s). Every read gets the same signal. */
+export const DIGEST_SALES_DETAIL_MS = 8_000;
+/** The breakdowns the digest reads, beside `sales_report_daily`: exactly four Sales RPCs per shop/day. */
+export const DIGEST_SALES_DETAIL_DIMENSIONS = ["channel", "hour_weekday", "server"] as const satisfies readonly SalesDimension[];
+
+type RpcClient = Pick<Sb, "rpc">;
+type RpcResult = { data: unknown; error: { code?: string; message?: string } | null };
+
+/**
+ * Runs `tasks` in order with at most `limit` in flight; results keep the tasks' order. The tasks never reject
+ * (each read settles to a `Loaded`), so one slow task holds only its own slot.
+ */
+async function runBounded<const F extends readonly (() => Promise<unknown>)[]>(limit: number, tasks: F): Promise<{ -readonly [K in keyof F]: F[K] extends () => Promise<infer R> ? R : never }> {
+  const out: unknown[] = new Array(tasks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < tasks.length) {
+      const i = next++;
+      out[i] = await tasks[i]!();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, tasks.length)) }, worker));
+  return out as { -readonly [K in keyof F]: F[K] extends () => Promise<infer R> ? R : never };
+}
+
+/**
+ * Sales reads in flight at once for one shop: the Sales page's own per-shop bound (plan §7, "the Sales constant").
+ */
+export const DIGEST_SALES_DETAIL_CONCURRENCY = SALES_WINDOW_CONCURRENCY;
+
+/**
+ * The Sales report's own reads for day D ONLY (never D-7..D): `sales_report_daily` once and
+ * `sales_report_breakdown` for channel, hour_weekday and server (the server dimension is the Sales page's
+ * servers view; no other source gives its ranking). Four RPCs, read-only (0232/0248 are SECURITY DEFINER
+ * reads, service role here), at most `DIGEST_SALES_DETAIL_CONCURRENCY` (2) in flight at once, all under ONE
+ * deadline for the whole set (8 s, CC-confirmed D8): one AbortSignal passed to every RPC, each read settles at the
+ * deadline even if the transport ignores the signal, and a read still QUEUED at the deadline never starts. A
+ * stalled, queued-out, failed or missing read is that part's `error` / `unavailable` — "not available" in the
+ * digest, never $0 — and nothing else is held up.
+ * Never logs an RPC message, an argument or a payload (lib/sales-reports.ts rule).
+ */
+export async function loadSalesDetail(sb: RpcClient, locationId: string, day: string, deadlineMs = DIGEST_SALES_DETAIL_MS): Promise<SalesDetailFacts> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => { resolve("deadline"); controller.abort(); }, deadlineMs);
+  });
+  const read = async <T,>(area: string, fn: string, args: Record<string, unknown>, map: (data: unknown) => T): Promise<Loaded<T>> => {
+    // Queued past the deadline: the read never starts, and its lines print as unknown (never as zero).
+    if (controller.signal.aborted) { console.error(`[digest v2] sales detail ${area}: deadline`); return failed(); }
+    try {
+      const call = Promise.resolve(sb.rpc(fn, args).abortSignal(controller.signal) as PromiseLike<RpcResult>);
+      call.catch(() => {}); // a rejection after the deadline already decided is not unhandled
+      const res = await Promise.race([call, deadline]);
+      if (res === "deadline") { console.error(`[digest v2] sales detail ${area}: deadline`); return failed(); }
+      if (res.error) {
+        console.error(`[digest v2] sales detail ${area}: read failed`);
+        // 0232 not applied: the source is not there (never a fake empty report).
+        return res.error.code === "PGRST202" || res.error.code === "42883" ? unavailable("sales_reads_not_installed") : failed();
+      }
+      return ok(map(res.data));
+    } catch {
+      console.error(`[digest v2] sales detail ${area}: read failed`);
+      return failed();
+    }
+  };
+  const window = { p_location_id: locationId, p_from: day, p_to: day };
+  const breakdown = (dimension: (typeof DIGEST_SALES_DETAIL_DIMENSIONS)[number]) => read(dimension, "sales_report_breakdown",
+    { ...window, p_dimension: dimension }, (data) => mergeBreakdown(dimension, [(data ?? []) as BreakdownRaw[]]));
+  try {
+    const totals = () => read("daily", "sales_report_daily", window, (data) => salesDetailTotals(data as DailyRaw, day));
+    const [t, channels, hours, servers] = await runBounded(DIGEST_SALES_DETAIL_CONCURRENCY, [
+      totals, () => breakdown("channel"), () => breakdown("hour_weekday"), () => breakdown("server"),
+    ] as const);
+    return { totals: t, channels, hours, servers };
+  } finally {
+    clearTimeout(timer);
+    controller.abort(); // release anything still in flight
   }
 }
 
@@ -298,21 +385,37 @@ async function loadPeople(sb: Sb, locationId: string, day: string): Promise<Load
  * 09:00 UTC nightly, so the digest pulls D for this shop itself, bounded (20 s) and fail-soft, just
  * before composing; the nightly pull stays the backstop. A pull that is off or fails = "labor not
  * available yet" — never zero, never yesterday's partial rows dressed as the day.
+ *
+ * `labor_not_connected` (digests round 3 PR 4, fix round 2, CC ruling D-4): the pull ran and matched NO shop, because
+ * this shop has no Toast connection. Nothing was attempted and nothing was written: a KNOWN state, told apart from
+ * `labor_pull_failed` (a write may have been cut). The digest's own Toast line reads exactly as before for both.
  */
 export const DIGEST_LABOR_PULL_MS = 20_000;
 export async function laborForDigest(
   locationId: string, day: string,
-  deps: { enabled: () => boolean; pull: (day: string, locationId: string) => Promise<{ ok: boolean }>; read: () => Promise<Loaded<LaborSummary>> },
+  deps: { enabled: () => boolean; pull: (day: string, locationId: string) => Promise<{ ok: boolean; connected?: boolean }>; read: () => Promise<Loaded<LaborSummary>> },
 ): Promise<Loaded<LaborSummary>> {
   if (!deps.enabled()) return unavailable("labor_off");
-  let pulled = false;
-  try { pulled = (await deps.pull(day, locationId)).ok; } catch { pulled = false; }
-  if (!pulled) return unavailable("labor_pull_failed");
+  let pulled: { ok: boolean; connected?: boolean } = { ok: false };
+  try { pulled = await deps.pull(day, locationId); } catch { pulled = { ok: false }; }
+  // Only an explicit `connected: false` on a pull that did not succeed: anything else is a failed pull (fail closed).
+  if (pulled?.ok !== true) return unavailable(pulled?.connected === false ? "labor_not_connected" : "labor_pull_failed");
   return deps.read();
 }
 
+/**
+ * What one shop's digest pull came to (`runToastLaborPull([day], { locationIds: [shop] })`). The pull reads only ACTIVE
+ * shops that hold a Toast restaurant GUID (lib/toast/labor.ts), so "it ran, and there is no result row at all" means
+ * the shop was not in that set: it has no Toast connection, no request was sent and no row was written. A failed
+ * locations read is a result row (`*`), so it can never look like that. A pull that did not run is never "not connected".
+ */
+export function laborPullOutcome(r: { ran: boolean; results: ReadonlyArray<{ ok: boolean }> }): { ok: boolean; connected: boolean } {
+  if (r.ran === true && Array.isArray(r.results) && r.results.length === 0) return { ok: false, connected: false };
+  return { ok: r.ran === true && Array.isArray(r.results) && r.results.length > 0 && r.results.every((x) => x.ok === true), connected: true };
+}
+
 export async function loadLabor(sb: Sb, locationId: string, day: string, sales: Loaded<SalesFacts>): Promise<Loaded<LaborSummary>> {
-  // Week-to-date (Mon..D) for the 40 h flag; D for everything else.
+  // Payroll-week-to-date (Sun..D by Toast business date, weekStart) for the 40 h flag; D for everything else.
   const rows = await selectAllRows<{ employee_guid: string; employee_first_name: string | null; job_name: string | null; business_date: string; hours: number | string | null; overtime_hours: number | string | null; out_at: string | null }>((f, t) =>
     sb.from("toast_time_entries").select("employee_guid, employee_first_name, job_name, business_date, hours, overtime_hours, out_at")
       .eq("location_id", locationId).eq("deleted", false).gte("business_date", weekStart(day)).lte("business_date", day)
@@ -325,25 +428,46 @@ export async function loadLabor(sb: Sb, locationId: string, day: string, sales: 
   return ok(summarizeLabor(day, entries, sales.kind === "ok" ? sales.value.today.netCents : null));
 }
 
+/**
+ * The schedule reader's own catch (F8, PR 2 fix round). Not `settle`: settle logs the thrown message, and a reader's
+ * message could carry response text or a credential. This logs ONE fixed code and nothing from the error, and yields
+ * "Schedule not available" (`error`). A synchronous throw from `shopWindow` is caught too (awaited inside the try).
+ */
+async function readScheduleWindow(reader: ScheduleReader, locationId: string, from: string, to: string): Promise<Loaded<ShopSchedule>> {
+  try { return await reader.shopWindow(locationId, from, to); }
+  catch {
+    console.error("[digests] schedule: reader_threw");
+    return failed();
+  }
+}
+
 /** Every v2 area for one shop and business day. Never throws. */
-export async function loadShopV2Facts(sb: Sb, locationId: string, day: string, now: Date): Promise<ShopV2Facts> {
+/**
+ * `opts.schedule` (digests round 3, PR 2): the run's ONE schedule reader (lib/report-digests.ts buildIO). When given,
+ * the shop's published schedule for [D, D+1] is read beside the other areas, never behind the Toast pull, and is
+ * `schedule` on the facts; the reader never throws. No reader = the key is absent (no staffing line at all).
+ */
+export async function loadShopV2Facts(sb: Sb, locationId: string, day: string, now: Date, opts: { schedule?: ScheduleReader } = {}): Promise<ShopV2Facts> {
   const s = sharedReads(sb, locationId, day);
   const deliveries = memo(() => loadDeliveries(sb, s, locationId, day));
-  const [sales, catering, ordering, receiving, inventory, people] = await Promise.all([
+  const reader = opts.schedule;
+  const [sales, salesDetail, catering, ordering, receiving, inventory, people, schedule] = await Promise.all([
     settle(() => loadSales(sb, locationId, day), "sales"),
+    // Never throws (each part settles on its own, under its own 8 s deadline). Read once per shop/day: the
+    // engine memoizes this whole fact set (Run.shopFacts), so every recipient and the unified digest share it.
+    loadSalesDetail(sb, locationId, day),
     settle(() => loadCateringNight(sb, locationId, day), "catering"),
     settle(() => loadOrdering(sb, s, locationId, day, now), "ordering"),
     settle(() => loadReceiving(sb, deliveries, s, locationId, day), "receiving"),
     settle(() => loadInventory(sb, deliveries, s, locationId, day), "inventory"),
     settle(() => loadPeople(sb, locationId, day), "people"),
+    // Belt and braces: the reader never throws, and a throw would still be "not available", never a lost digest.
+    reader ? readScheduleWindow(reader, locationId, day, lookaheadDay(day)) : Promise.resolve(undefined),
   ]);
   const labor = await settle(() => laborForDigest(locationId, day, {
     enabled: laborPullEnabled,
-    pull: async (d, loc) => {
-      const r = await runToastLaborPull([d], { deadlineMs: DIGEST_LABOR_PULL_MS, context: "digest", locationIds: [loc] });
-      return { ok: r.ran && r.results.length > 0 && r.results.every((x) => x.ok) };
-    },
+    pull: async (d, loc) => laborPullOutcome(await runToastLaborPull([d], { deadlineMs: DIGEST_LABOR_PULL_MS, context: "digest", locationIds: [loc] })),
     read: () => loadLabor(sb, locationId, day, sales),
   }), "labor");
-  return { lookahead: lookaheadDay(day), sales, catering, ordering, receiving, inventory, people, labor };
+  return { lookahead: lookaheadDay(day), sales, catering, ordering, receiving, inventory, people, labor, salesDetail, ...(schedule ? { schedule } : {}) };
 }

@@ -222,6 +222,11 @@ export const NON_DESTRUCTIVE_ACTIONS = [
   // retry, refreshed). The human act itself is `catering.refund.request` (destructive, written in SQL by the reserve).
   // This row records what the payment provider then did, so it is an observation like provider_refunded.
   "catering.refund.stripe_result",
+  // Catering refunds Part B2 (0362): the notices worker's record of ONE provider attempt (a customer receipt / a staff
+  // refund notice): ids, kind, attempt, outcome and the provider's error code only — never an address. A system act
+  // (the cron), never destructive.
+  "catering.refund.customer_email",
+  "catering.refund.staff_email",
   "catering.pipeline.create",
   "catering.pipeline.edit",
   "catering.pipeline.stage_move",
@@ -443,6 +448,16 @@ export const RESERVED_ACTIONS = [
   // true; who, the quote, the payment, the amount, the reason code, where it was opened from — never the note) in the
   // same transaction as the row. No TypeScript audit() call site: lib/catering/refunds.ts only calls the RPC.
   "catering.refund.request",
+  // SQL-only: 0359 (Part B1 v2) `catering_refund_release` (F12) / `catering_refund_attach` (F16) each INSERT one audit
+  // row (destructive literally true; who, the request, the payment, the finding / the refund id, the account slot, the
+  // mode and the credential fingerprint — never the note, never a key) in the same transaction as the row they resolve.
+  // No TypeScript audit() call site: lib/catering/refunds.ts only calls the RPCs.
+  "catering.refund.release",
+  "catering.refund.attach",
+  // SQL-only: 0362 (Part B2) `catering_refund_notices_set` — THE operator statement (owner only, run by CC on Juan's
+  // word) INSERTs one row per recorded ON / OFF (destructive literally true, actor null, actor_context operator, the
+  // transition count and the baseline counts). No TypeScript audit() call site.
+  "catering.refund.notices_switch",
   // Emitted from SQL only — migration 0198 rewrote the PostgREST-role grants on public.users
   // (LRA-001 credential columns readable, LRA-214 self-promotion via PATCH) and INSERTs its own
   // audit row with destructive=true literally. Grant changes never go through app code.

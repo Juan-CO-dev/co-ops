@@ -9,6 +9,7 @@
  */
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 
 const read = name => readFileSync(`supabase/migrations/${name}`, 'utf8');
@@ -18,23 +19,9 @@ const extract = (sql, pattern) => { const found = sql.match(pattern); assert.ok(
 const functionSql = (sql, name) => extract(sql, new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?end(?:;\\s*| )\\$\\$;`, 'i'));
 const id = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const actor = id(1), shop = id(2), otherShop = id(3), vendor = id(4), sku = id(5);
-let checks = 0, batchNumber = 100;
-const check = (ok, message) => { assert.ok(ok, message); checks++; console.log(`ok   ${message}`); };
-const db = new PGlite();
-const one = async (sql, params = []) => (await db.query(sql, params)).rows[0];
-async function refuses(fn, code) {
-  let error;
-  try { await fn(); } catch (e) { error = e; }
-  check(error && error.message.includes(code), `refuses ${code}${error ? ` (${error.message})` : ' (unexpected success)'}`);
-}
-
-try {
-  const globalGuard = "  if exists (select 1 from public.vendor_import_batches where id = p_batch_id and location_id is not null) then\n    raise exception 'shop_batch_requires_shop_apply';\n  end if;\n";
-  const globalEvidenceScope = '        and b.location_id is null\n';
-  const fixedGlobal = functionSql(migration, 'apply_vendor_import').replaceAll('\r\n', '\n');
-  check(fixedGlobal.includes(globalGuard) && fixedGlobal.includes(globalEvidenceScope) &&
-    fixedGlobal.replace(globalGuard, '').replace(globalEvidenceScope, '') ===
-    functionSql(old, 'apply_vendor_import').replaceAll('\r\n', '\n'), 'global re-emit differs from 0259 ONLY by scope guard and global-only evidence scope');
+async function prepareFixture(db) {
+  const one = async (sql, params = []) => (await db.query(sql, params)).rows[0];
+  let batchNumber = 100;
   await db.exec(`
     create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
     grant usage on schema public to anon, authenticated, service_role;
@@ -96,6 +83,35 @@ try {
   const apply = (batch, fn = 'apply_vendor_import_shop', overrides = {}) => one(`select ${fn}($1,$2,$3,$4::jsonb) as r`,
     [batch.id, overrides.digest ?? batch.digest, overrides.actor ?? actor, JSON.stringify(overrides.ops ?? batch.ops)]).then(row => row.r);
   const countPrices = async () => (await one('select count(*)::int as n from vendor_price_history')).n;
+
+  return { db, one, stage, apply, countPrices, actor, shop, otherShop, vendor, sku, initial, snapshot };
+}
+
+export async function createVendorImportFixture() {
+  const db = new PGlite();
+  try {
+    return await prepareFixture(db);
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
+}
+
+async function prove0293({ db, one, stage, apply, countPrices, initial }) {
+  let checks = 0;
+  const check = (ok, message) => { assert.ok(ok, message); checks++; console.log(`ok   ${message}`); };
+  async function refuses(fn, code) {
+    let error;
+    try { await fn(); } catch (e) { error = e; }
+    check(error && error.message.includes(code), `refuses ${code}${error ? ` (${error.message})` : ' (unexpected success)'}`);
+  }
+
+  const globalGuard = "  if exists (select 1 from public.vendor_import_batches where id = p_batch_id and location_id is not null) then\n    raise exception 'shop_batch_requires_shop_apply';\n  end if;\n";
+  const globalEvidenceScope = '        and b.location_id is null\n';
+  const fixedGlobal = functionSql(migration, 'apply_vendor_import').replaceAll('\r\n', '\n');
+  check(fixedGlobal.includes(globalGuard) && fixedGlobal.includes(globalEvidenceScope) &&
+    fixedGlobal.replace(globalGuard, '').replace(globalEvidenceScope, '') ===
+    functionSql(old, 'apply_vendor_import').replaceAll('\r\n', '\n'), 'global re-emit differs from 0259 ONLY by scope guard and global-only evidence scope');
 
   for (const name of ['stage_vendor_import(jsonb,jsonb)', 'apply_vendor_import(uuid,text,uuid,jsonb)', 'apply_vendor_import_shop(uuid,text,uuid,jsonb)']) {
     for (const role of ['anon', 'authenticated', 'service_role']) {
@@ -218,6 +234,13 @@ try {
   await db.query("update vendor_import_batches set status='superseded' where id=$1", [ownScope.id]);
   check((await stage(shop, null, null, scopeSource)).id !== ownScope.id, 'superseded batch permits fresh staging');
   console.log(`PASS 0293: ${checks} checks, including both broken-variant proofs; in-memory only.`);
-} finally {
-  await db.close();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const fixture = await createVendorImportFixture();
+  try {
+    await prove0293(fixture);
+  } finally {
+    await fixture.db.close();
+  }
 }

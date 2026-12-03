@@ -16,7 +16,7 @@ import {
   type DigestSection,
   type ShopDayFacts,
 } from "@/lib/report-digests-compose";
-import { canOpen, digestLink, NO_ACCESS_VIEWER, targetPath, type DigestTarget, type LinkViewer } from "@/lib/report-digests-links";
+import { canOpen, digestLink, isLiveTarget, NO_ACCESS_VIEWER, sectionLink, targetPath, type DigestTarget, type LinkViewer } from "@/lib/report-digests-links";
 import { DIGEST_ANCHORS } from "@/lib/report-digests-anchors-shared";
 import { withReturnFragment } from "@/lib/nav-redirect";
 import { ok } from "@/lib/report-digests-v2-shared";
@@ -72,9 +72,11 @@ describe("the link map (targetPath)", () => {
     [{ to: "counts", location: A }, `/operations/counts?location=${A}`],
     [{ to: "vendor_mail", location: A }, `/operations/vendor-mail?location=${A}`],
     [{ to: "team", location: A }, `/reports/trends/team?location=${A}`],
+    // Digests round 3: with a day, Team opens on that one day (resolveTrendRange reads range/from/to).
+    [{ to: "team", location: A, day: DAY }, `/reports/trends/team?${q(A)}`],
     [{ to: "yield", location: A }, `/operations/production/yield?location=${A}`],
     [{ to: "pipeline" }, "/catering/pipeline"],
-    [{ to: "pipeline", lead: "lead-7" }, "/catering/pipeline?lead=lead-7#lead-lead-7"],
+    [{ to: "pipeline", lead: "lead-7", leadShop: A }, "/catering/pipeline?lead=lead-7#lead-lead-7"],
     [{ to: "pipeline", anchor: "to_ring" }, `/catering/pipeline#${DIGEST_ANCHORS.pipelineToRing}`],
     [{ to: "quotes", quote: "qt-1" }, "/catering/quotes?quote=qt-1"],
     [{ to: "prep_demand" }, "/admin/catering/prep-demand"],
@@ -88,9 +90,16 @@ describe("the link map (targetPath)", () => {
   });
 
   it("anything that is not an id or a day never rides in a URL", () => {
-    expect(digestLink({ baseUrl: BASE }, { to: "pipeline", lead: "Jane Doe" })).toBeNull();
-    expect(digestLink({ baseUrl: BASE }, { to: "pipeline", lead: "jane@example.com" }, { to: "pipeline" })).toBe(`${BASE}/catering/pipeline`);
+    expect(digestLink({ baseUrl: BASE }, { to: "pipeline", lead: "Jane Doe", leadShop: A })).toBeNull();
+    expect(digestLink({ baseUrl: BASE }, { to: "pipeline", lead: "jane@example.com", leadShop: A }, { to: "pipeline" })).toBe(`${BASE}/catering/pipeline`);
     expect(digestLink({ baseUrl: BASE }, { to: "reports_hub", location: A, day: "yesterday" })).toBeNull();
+    expect(digestLink({ baseUrl: BASE }, { to: "team", location: A, day: "yesterday" })).toBeNull();
+  });
+
+  it("team with a day: the gate is unchanged (the day never widens or narrows who may open it)", () => {
+    for (const v of [GM_A, AGM_A, MOO_NO_MEMBERSHIP, OWNER, CATERING_MGR, SHIFT_LEAD_A, SMM, NO_ACCESS_VIEWER, { role: "gm", level: 7, locations: [B] }]) {
+      expect(canOpen(v, { to: "team", location: A, day: DAY }), v.role).toBe(canOpen(v, { to: "team", location: A }));
+    }
   });
 });
 
@@ -141,14 +150,24 @@ describe("GM shop digest: every section links to its own screen", () => {
     const map = Object.fromEntries(sections(GM_A).map((s) => [s.title.replace(/ · .*/, ""), s.href]));
     expect(map).toEqual({
       Headline: `${BASE}/reports/sales?${q(A)}`,
-      Ordering: `${BASE}/ordering?location=${A}`,
+      // Digests round 3 (PR 1b): the live screens open at the part the section is about.
+      Ordering: `${BASE}/ordering?location=${A}#todays-orders`,
       Receiving: `${BASE}/operations/receiving?location=${A}#recent-deliveries`,
-      Inventory: `${BASE}/operations/counts?location=${A}`,
+      Inventory: `${BASE}/operations/counts?location=${A}#on-hand`,
       Operations: `${BASE}/reports/operations?${q(A)}`,
       "Sales detail": `${BASE}/reports/sales?${q(A)}`,
-      People: `${BASE}/reports/trends/team?location=${A}`,
-      Tomorrow: `${BASE}/ordering?location=${A}`,
+      // Digests round 3: People opens Team on the digest's day.
+      People: `${BASE}/reports/trends/team?${q(A)}`,
+      Tomorrow: `${BASE}/ordering?location=${A}#order-cutoffs`,
     });
+  });
+
+  it("the labor section and its day-D lines open Team on the digest's day", () => {
+    const labor = { totalHours: 8, people: [{ employeeGuid: "e1", firstName: "Person A", hours: 8, unknownShifts: 0 }], byJob: [{ job: "Line", hours: 8 }], openEntries: 0, unknownHoursEntries: 0, partial: false, salesPerLaborHourCents: 1250, overtimeAssessed: true, dayOvertime: [], weekOvertime: [] };
+    const s = composeShopSections(shop(A, "Shop A", { v2: v2Fixture({ labor: ok(labor) } as never) }), "en", BASE, false, GM_A);
+    const sec = s.find((x) => x.title === "Labor")!;
+    expect(sec.href).toBe(`${BASE}/reports/trends/team?${q(A)}`);
+    for (const l of sec.lines) expect(l.href, l.label).toBe(`${BASE}/reports/trends/team?${q(A)}`);
   });
 
   it("line links: a delivery opens its own page, a PO its panel, a report its detail for the day, sales lines their view", () => {
@@ -178,7 +197,9 @@ describe("GM shop digest: every section links to its own screen", () => {
   it("the email shows a visible link per section, the line labels as links, and keeps the general link at the bottom", () => {
     for (const [lang, open, cta] of [["en", "Open this in the app →", "Open reports"], ["es", "Abrir esto en la app →", "Abrir reportes"]] as const) {
       const mail = renderShopDigest(shop(A, "Shop A"), { language: lang, baseUrl: BASE, viewer: GM_A });
-      expect(mail.html.split(open).length - 1).toBe(8);
+      // 8 sections: 5 dated + 3 live (Ordering, Inventory, Tomorrow), whose link says it shows the current day.
+      expect(mail.html.split(open).length - 1).toBe(5);
+      expect(mail.html.split(lang === "en" ? "Open this in the app (live: shows the current day) →" : "Abrir esto en la app (en vivo: muestra el día actual) →").length - 1).toBe(3);
       expect(mail.html).toContain(`href="${BASE}/operations/receiving/dlv-1"`);
       expect(mail.html).toContain("text-decoration:underline");
       expect(mail.html).toContain(cta);
@@ -243,9 +264,11 @@ describe("catering digest: lead lines open the lead by id, never a name in the U
     expect(map).toEqual([
       // Below the Sales floor: yesterday's catering slice of Sales is not theirs → the pipeline.
       ["Yesterday", `${BASE}/catering/pipeline`],
-      ["Today", `${BASE}/catering/pipeline`],
-      ["Early tomorrow", `${BASE}/catering/pipeline`],
-      ["Needs action", `${BASE}/catering/pipeline`],
+      // Digests round 3 (PR 1b): the day's sections open the board filtered to that day's booked orders at the
+      // shop; "Needs action" with no follow-up due opens the stage board.
+      ["Today", `${BASE}/catering/pipeline?day=${TODAY}&location=${A}&view=booked`],
+      ["Early tomorrow", `${BASE}/catering/pipeline?day=2026-10-08&location=${A}&view=booked`],
+      ["Needs action", `${BASE}/catering/pipeline#pipeline-stages`],
       [expect.any(String), `${BASE}/catering/pipeline#${DIGEST_ANCHORS.pipelineToRing}`],
     ]);
   });
@@ -261,7 +284,7 @@ describe("catering digest: lead lines open the lead by id, never a name in the U
       expect(hrefs).toContain(`${BASE}/catering/pipeline?lead=lead-1#lead-lead-1`);
       expect(hrefs).toContain(`${BASE}/catering/pipeline?lead=lead-2#lead-lead-2`);
       expect(hrefs).toContain(`${BASE}/catering/quotes?quote=qt-1`);
-      expect(hrefs).toContain(`${BASE}/admin/catering/prep-demand`);
+      expect(hrefs).toContain(`${BASE}/admin/catering/prep-demand?location=${A}&tab=sku`);
       expect(hrefs).toContain(`${BASE}/stations?loc=${A}`);
       for (const h of hrefs) for (const pii of ["Jane", "Doe", "John", "Roe", "Acme", "q="]) expect(h).not.toContain(pii);
     }
@@ -296,3 +319,61 @@ describe("the sign-in round trip keeps a deep link's anchor", () => {
   });
 });
 
+describe("digests PR 2 (§2.4): the reconcile target mirrors /admin/people-reconcile and its admin shell", () => {
+  const PREP_A: LinkViewer = { role: "prep_mgr", level: 6, locations: [A] };
+  const KEY_HOLDER_A: LinkViewer = { role: "key_holder", level: 4, locations: [A] };
+  const CGS: LinkViewer = { role: "cgs", level: 10, locations: [] };
+  const rec = (location: string): DigestTarget => ({ to: "reconcile", location });
+
+  it("its path is /admin/people-reconcile?loc=<shop> (the page reads ?loc=)", () => {
+    expect(targetPath(rec(A))).toBe(`/admin/people-reconcile?loc=${A}`);
+    expect(digestLink({ baseUrl: `${BASE}/` }, rec(B))).toBe(`${BASE}/admin/people-reconcile?loc=${B}`);
+  });
+
+  // Hand-written from the page: GM own shop, MoO / Owner / CGS any shop, everyone else never.
+  const gate: Array<[string, LinkViewer | null | undefined, string, boolean]> = [
+    ["GM, own shop", GM_A, A, true],
+    ["GM, another shop", GM_A, B, false],
+    ["MoO with no membership, A", MOO_NO_MEMBERSHIP, A, true],
+    ["MoO with no membership, B", MOO_NO_MEMBERSHIP, B, true],
+    ["owner, B", OWNER, B, true],
+    ["CGS, A", CGS, A, true],
+    ["AGM, own shop", AGM_A, A, false],
+    ["catering manager, own shop", CATERING_MGR, A, false],
+    ["prep manager, own shop", PREP_A, A, false],
+    ["social media manager, own shop", SMM, A, false],
+    ["shift lead, own shop", SHIFT_LEAD_A, A, false],
+    ["key holder, own shop", KEY_HOLDER_A, A, false],
+    ["an unknown role claiming level 9", { role: "regional_wizard", level: 9, locations: [A] }, A, false],
+    ["NO_ACCESS_VIEWER", NO_ACCESS_VIEWER, A, false],
+    ["null viewer", null, A, false],
+    ["undefined viewer (unscoped, like every target)", undefined, A, true],
+  ];
+  it.each(gate)("%s → %s", (_name, viewer, location, expected) => {
+    expect(canOpen(viewer, rec(location))).toBe(expected);
+  });
+
+  it('"all" is no link, even for the owner', () => {
+    for (const v of [OWNER, CGS, MOO_NO_MEMBERSHIP, GM_A]) expect(digestLink({ baseUrl: BASE, viewer: v }, rec("all")), v.role).toBeNull();
+  });
+
+  it("a shop that is not an id is no link", () => {
+    expect(digestLink({ baseUrl: BASE, viewer: OWNER }, rec("Shop A"))).toBeNull();
+  });
+
+  it("it is a LIVE screen", () => {
+    expect(isLiveTarget(rec(A))).toBe(true);
+    expect(sectionLink({ baseUrl: BASE, viewer: GM_A }, rec(A))).toEqual({ href: `${BASE}/admin/people-reconcile?loc=${A}`, live: true });
+  });
+
+  it("the chain reconcile → stations → nothing: a GM gets reconcile, an AGM stations, a viewer with no access nothing", () => {
+    const chain: DigestTarget[] = [rec(A), { to: "stations", location: A }];
+    expect(digestLink({ baseUrl: BASE, viewer: GM_A }, ...chain)).toBe(`${BASE}/admin/people-reconcile?loc=${A}`);
+    expect(digestLink({ baseUrl: BASE, viewer: AGM_A }, ...chain)).toBe(`${BASE}/stations?loc=${A}`);
+    expect(digestLink({ baseUrl: BASE, viewer: SMM }, ...chain)).toBe(`${BASE}/stations?loc=${A}`);
+    expect(digestLink({ baseUrl: BASE, viewer: null }, ...chain)).toBeNull();
+    expect(digestLink({ baseUrl: BASE, viewer: NO_ACCESS_VIEWER }, ...chain)).toBeNull();
+    // A GM of another shop: neither screen of A.
+    expect(digestLink({ baseUrl: BASE, viewer: { role: "gm", level: 7, locations: [B] } }, ...chain)).toBeNull();
+  });
+});
