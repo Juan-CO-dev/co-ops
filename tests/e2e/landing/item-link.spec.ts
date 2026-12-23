@@ -1,4 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { portBase } from '../../../scripts/landing/e2e-ports.cjs';
 import { landingTenantConfig } from '../../../config/tenant/landing';
 import { itemOrderUrl } from '../../../lib/landing/item-order-url-shared';
@@ -78,7 +80,8 @@ test('switching language keeps the sub and the ad; Meta sees neither the item in
   await page.locator('header').getByRole('link', { name: 'ES', exact: true }).click();
   expect((await (await navigation).allHeaders()).referer ?? '').not.toContain('item');
   await expect(page).toHaveURL(`/?lang=es&ad=campaign-new&item=${ITEM}`);
-  expect(await hrefs(page, heroPickup)).toEqual(routed);
+  await page.waitForLoadState('load'); // a link click, unlike goto, returns at commit: before parsing and hydration
+  await expect.poll(() => hrefs(page, heroPickup)).toEqual(routed);
   await answerConsent(page, 'accepted');
   await expectSdkBlind(page);
   const hero = page.locator(heroPickup).first();
@@ -96,20 +99,26 @@ test('leaving before the address bar is cleaned (privacy page; saved acceptance 
   await page.goto(`/?ad=campaign-new&item=${ITEM}`);
   await page.locator('[data-landing-consent] a').click();
   await expect(page).toHaveURL(/\/privacy\?lang=en$/);
+  await page.waitForLoadState('load');
   await page.locator('[data-landing-consent] button').first().click();
   await expectSdkBlind(page);
 
   await context.addCookies([{ name: 'landing_consent', value: 'accepted', url: `http://localhost:${portBase}` }]);
+  // The product gives the lookup one second; hold it for as long as this test needs.
+  await page.addInitScript(() => { AbortSignal.timeout = () => new AbortController().signal; });
   let held = 0, release: () => void = () => {}; const gate = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/api/landing/ad-code', async route => { if (held++ === 0) await gate; await route.fulfill({ json: { ad: 'campaign-new' } }).catch(() => {}); });
-  await page.goto(`/?lang=en&ad=campaign-new&item=${ITEM}`);
+  await page.goto(`/?lang=en&ad=campaign-new&item=${ITEM}`, { waitUntil: 'domcontentloaded' });
   await expect.poll(() => held).toBe(1);
-  expect(page.url()).toContain(`item=${ITEM}`);
+  expect(page.url()).toContain(`item=${ITEM}`); // not cleaned yet: this is the state being tested
+  const navigation = page.waitForRequest(request => request.isNavigationRequest() && request.url().includes('lang=es'));
   await page.locator('header').getByRole('link', { name: 'ES', exact: true }).click();
-  await expect(page.locator('html, .landing-v2-page').last()).toHaveAttribute('lang', 'es');
+  expect((await (await navigation).allHeaders()).referer ?? '').not.toContain('item');
+  await expect(page.locator('.landing-v2-page')).toHaveAttribute('lang', 'es');
+  await page.waitForLoadState('load');
   release();
   await expectSdkBlind(page);
-  expect(await hrefs(page, heroPickup)).toEqual(routed);
+  await expect.poll(() => hrefs(page, heroPickup)).toEqual(routed);
 });
 
 test('a refusal sends nothing and stores no item', async ({ page }) => {
@@ -132,4 +141,35 @@ test('an item link is not a new indexable page: same canonical, hreflang and rob
     expect(item).toEqual(ad);
     expect(JSON.stringify(item.tags)).not.toContain('item=');
   }
+});
+
+test('the real POST routes still accept an item page (its referrer policy keeps a valid Origin)', async ({ page }) => {
+  await page.route('https://connect.facebook.net/**', route => route.fulfill({ contentType: 'application/javascript', body: '' }));
+  const seen: { path: string; origin?: string; status: number }[] = [];
+  // Models TLS termination for the HTTPS-configured fixture (as tracking.spec.ts does). Only the page's own
+  // origin is translated: a missing, null or foreign Origin reaches the guard as it is and is refused there.
+  const relay = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const headers = { ...req.headers, host: `localhost:${portBase}` }, sent = req.headers.origin;
+    if (sent === origin) headers.origin = `https://localhost:${portBase}`;
+    const upstream = httpRequest({ hostname: 'localhost', port: portBase, path: req.url, method: req.method, headers }, response => {
+      if (req.method === 'POST') seen.push({ path: req.url!, origin: sent, status: response.statusCode! });
+      res.writeHead(response.statusCode!, response.headers); response.pipe(res);
+    });
+    upstream.on('error', () => { res.writeHead(502); res.end(); }); upstream.end(Buffer.concat(chunks));
+  });
+  await new Promise<void>(resolve => relay.listen(0, '127.0.0.1', resolve));
+  const origin = `http://localhost:${(relay.address() as AddressInfo).port}`;
+  try {
+    await page.goto(`${origin}/?ad=subsim-photo&item=${ITEM}`);
+    await answerConsent(page, 'accepted');
+    await expect(page.locator('#landing-meta-pixel')).toHaveCount(1); // the ad lookup has finished
+    const hero = page.locator(heroPickup).nth(1);
+    await hero.evaluate(link => link.addEventListener('click', event => event.preventDefault()));
+    await hero.click();
+    await expect.poll(() => seen.length).toBe(3);
+    expect(seen.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      { path: '/api/landing/ad-code', origin, status: 200 }, { path: '/api/landing/events', origin, status: 204 }, { path: '/api/landing/order-click', origin, status: 204 },
+    ]);
+  } finally { relay.closeAllConnections(); await new Promise<void>(resolve => relay.close(() => resolve())); }
 });
