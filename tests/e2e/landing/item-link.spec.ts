@@ -134,13 +134,14 @@ test('a refusal sends nothing and stores no item', async ({ page }) => {
 
 test('an item link is not a new indexable page: same canonical, hreflang and robots as an ad link', async ({ request }) => {
   const head = (html: string) => html.match(/<link rel="(?:canonical|alternate)"[^>]*>|<meta name="robots"[^>]*>|<meta property="og:url"[^>]*>/g);
-  for (const port of [portBase, portBase + 3]) for (const lang of ['en', 'es']) {
+  // Together, not in turn: the preview fixture (+3) has no database, so each of its pages waits out the client's retries.
+  await Promise.all([portBase, portBase + 3].flatMap(port => ['en', 'es'].map(async lang => {
     const read = async (extra: string) => { const response = await request.get(`http://localhost:${port}/?lang=${lang}${extra}`); return { robots: response.headers()['x-robots-tag'], tags: head(await response.text()) }; };
-    const ad = await read('&ad=campaign-new'), item = await read(`&ad=campaign-new&item=${ITEM}`);
+    const [ad, item] = await Promise.all([read('&ad=campaign-new'), read(`&ad=campaign-new&item=${ITEM}`)]);
     expect(ad.tags!.length).toBeGreaterThanOrEqual(5);
     expect(item).toEqual(ad);
     expect(JSON.stringify(item.tags)).not.toContain('item=');
-  }
+  })));
 });
 
 test('the real POST routes still accept an item page (its referrer policy keeps a valid Origin)', async ({ page }) => {
