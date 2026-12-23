@@ -17,11 +17,13 @@ export function resolveLandingLanguage(query: unknown, acceptLanguage: string | 
   return "en";
 }
 
-export function landingLanguageHref(language: Language, query: URLSearchParams, policy: {ads:readonly string[];utm?:Record<string,readonly string[]>} = landingTenantConfig.attribution, path = "/"): string {
+export function landingLanguageHref(language: Language, query: URLSearchParams, policy: {ads:readonly string[];utm?:Record<string,readonly string[]>} = landingTenantConfig.attribution, path = "/", item?: string): string {
   const attribution = captureAttribution(query.toString(), policy);
   const kept = new URLSearchParams({lang:language});
   if (attribution.ad !== "unattributed") kept.set("ad",attribution.ad);
   for (const [key,value] of Object.entries(attribution.utm)) kept.set(key,value);
   if (attribution.fbclid) kept.set("fbclid",attribution.fbclid);
+  // Already validated by the page (queryItem): the named sub survives a language change.
+  if (item) kept.set("item",item);
   return `${path}?${kept}`;
 }
