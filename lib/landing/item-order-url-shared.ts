@@ -19,3 +19,16 @@ export function itemOrderUrl(
   url.searchParams.set('servingOptionType', 'pickup');
   return url.href;
 }
+
+/** The sub a landing link names (`?item=<roster id>`): exactly one value that is a roster id.
+ * Anything else is no item, so the page is the ordinary one. Routing only: never stored or tracked. */
+export function queryItem(query: string): string | undefined {
+  const values = new URLSearchParams(query).getAll('item');
+  return values.length === 1 ? roster.find(product => product.id === values[0])?.id : undefined;
+}
+/** The same shops with their general pickup link opening `item` (the menu where a shop has no id for it).
+ * Swaps the destination only: item CONTEXT on an event belongs to the item placements, and the event
+ * contract drops a hero/shops/footer/sticky tap that carries one. */
+export function withItemPickup<T extends {key: string; pickupUrl: string}>(stores: T[], item: string | undefined): T[] {
+  return item ? stores.map(store => ({...store, pickupUrl: itemOrderUrl(store, item)})) : stores;
+}

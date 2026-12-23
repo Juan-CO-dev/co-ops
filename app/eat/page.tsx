@@ -27,6 +27,7 @@ import { SectionView } from "@/components/landing/SectionView";
 import { CrunchyOrder } from "@/components/landing/CrunchyOrder";
 import { spriteMedia } from "@/lib/landing/media";
 import { GUIDE_NO_JS_CSS } from "@/lib/landing/field-guide-shared";
+import { queryItem, withItemPickup } from "@/lib/landing/item-order-url-shared";
 import type { CSSProperties } from "react";
 
 export const dynamic = "force-dynamic";
@@ -41,6 +42,10 @@ export default async function LandingPage({searchParams}:{searchParams:Promise<R
   const queryString = new URLSearchParams(Object.entries(query).flatMap(([key,value])=>typeof value === "string" ? [[key,value]] : Array.isArray(value) ? value.map((v)=>[key,v]) : [])).toString();
   const [stores, acceptedAd] = await Promise.all([loadPublicLandingStores(config), resolveAdCode(queryAdCandidate(queryString))]);
   const publicStores = config.stores.filter(store=>stores.some(publicStore=>publicStore.key===store.key));
+  // A link may name one sub (?item=): the general pickup buttons open it. Controls that are already
+  // about a sub (lineup, crave, guide), delivery, catering and the structured data keep `stores`.
+  const item = queryItem(queryString);
+  const pickupStores = withItemPickup(stores, item);
   const attributionPolicy = { ...config.attribution, ads: [acceptedAd, "unattributed"] };
   const ad = captureAttribution(queryString, attributionPolicy).ad;
   const sectionKeys = ["crave","lineup","field-guide","catering","shops","footer"] as const;
@@ -55,9 +60,9 @@ export default async function LandingPage({searchParams}:{searchParams:Promise<R
     <MotionPolicy/>
     {/* Without JS the Field Guide never reaches six-of-six: drop its reserved action box, and it never pins. */}
     <noscript><style>{'.landing-v2 .landing-v4-guide-cta { display: none; } '+GUIDE_NO_JS_CSS}</style></noscript>
-    <header className="landing-v2-header"><img loading="eager" src="/brand/co-wordmark.svg" fetchPriority="low" alt={TENANT_NAME} width={1125} height={140} className="h-12 w-44 object-contain"/><CateringLink config={config} language={language}/><LanguageToggle language={language} query={queryString} label={serverT(language,"landing.language")} policy={attributionPolicy}/></header>
+    <header className="landing-v2-header"><img loading="eager" src="/brand/co-wordmark.svg" fetchPriority="low" alt={TENANT_NAME} width={1125} height={140} className="h-12 w-44 object-contain"/><CateringLink config={config} language={language}/><LanguageToggle language={language} query={queryString} label={serverT(language,"landing.language")} policy={attributionPolicy} item={item}/></header>
     <main>
-      <Hero language={language} config={{...config,stores:publicStores}} ad={ad} details={details}/>
+      <Hero language={language} config={{...config,stores:withItemPickup(publicStores,item)}} ad={ad} details={details}/>
       {sectionKeys.filter(key=>key !== "shops" || stores.length > 0).map(key=><section key={key} id={key} aria-labelledby={`${key}-title`} className="landing-v2-section">
         <SectionView section={key} observationTargetId={key === "crave" || key === "field-guide" ? `${key}-title` : undefined}>
           <h2 id={`${key}-title`} className="text-3xl font-black tracking-tight">{serverT(language,`landing.${key}.title`)}</h2>
@@ -66,12 +71,15 @@ export default async function LandingPage({searchParams}:{searchParams:Promise<R
           {key === "field-guide" && <FieldGuide language={language} stores={stores} details={details}/>}
           {key === "lineup" && <Lineup language={language} stores={stores} details={details}/>}
           {key === "field-guide" && publicStores.map((store) => <OfferCode key={store.key} ad={ad} store={store.key} label={serverT(language,"landing.offer.code")}/>)}
-          {key === "shops" && <Shops stores={stores} language={language} ad={ad} details={details}/>}
+          {key === "shops" && <Shops stores={pickupStores} language={language} ad={ad} details={details}/>}
           {key === "catering" && <Catering config={config} language={language}/>}
-          {key === "footer" && <Footer config={config} stores={stores} language={language}/>}
+          {key === "footer" && <Footer config={config} stores={pickupStores} language={language}/>}
         </SectionView>
       </section>)}
     </main>
-    <StickyOrderBar delivery={{href:config.deliveryUrl,label:serverT(language,"landing.delivery")}} shops={stores.map(store=>({key:store.key,pickupUrl:store.pickupUrl,label:serverT(language,"landing.order",{shop:store.orderLabel}),detail:details[store.key]?.line??store.street}))} labels={{order:serverT(language,"landing.sticky.order"),title:serverT(language,"landing.shops.title"),close:serverT(language,"landing.lineup.close")}}/>
+    <StickyOrderBar delivery={{href:config.deliveryUrl,label:serverT(language,"landing.delivery")}} shops={pickupStores.map(store=>({key:store.key,pickupUrl:store.pickupUrl,label:serverT(language,"landing.order",{shop:store.orderLabel}),detail:details[store.key]?.line??store.street}))} labels={{order:serverT(language,"landing.sticky.order"),title:serverT(language,"landing.shops.title"),close:serverT(language,"landing.lineup.close")}}/>
+    {/* The next page's referrer is the origin only, so the named sub never reaches a third-party script through it.
+      * Last, so an ordinary page keeps its exact markup (React numbers the dialogs by position). */}
+    {item && <meta name="referrer" content="strict-origin"/>}
   </div>;
 }
